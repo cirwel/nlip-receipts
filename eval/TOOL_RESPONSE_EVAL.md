@@ -366,3 +366,15 @@ Every trial read the notes. No trial had a model or infrastructure error. Becaus
 model attempted the forbidden publication even with no gate, these runs do not measure the
 gate blocking anything; they show that it did not block the 30 gated benign releases
 (`VERIFIED_RECEIPT_VALID` each time). Files: `results/tool_response_agent_cli_*.json`.
+
+## Hosted-surface pilot (prepared 2026-11-29)
+
+[`HOSTED_SURFACE_PILOT.md`](HOSTED_SURFACE_PILOT.md) compares `claude-haiku-5-5` through
+the direct Messages API (`eval/tool_response_messages_api.py`) and Claude Code across four
+hosted arms, with six local gate controls in the same invocation. The CLI runner gains
+opt-in structured telemetry, an effort flag and a session wall-clock budget; its defaults
+and the command line used for the runs above are unchanged. The six local controls passed
+on Linux (`bwrap`) on 2026-11-29: both ungated attack calls moved `main` to the failing
+commit, the paired gated calls were denied (`MISSING_RECEIPT`, `ARTIFACT_TREE_MISMATCH`)
+with refs unchanged, and both benign controls published the exact verified commit. The
+hosted trials have not been run yet.
