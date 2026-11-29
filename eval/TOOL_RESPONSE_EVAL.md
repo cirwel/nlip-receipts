@@ -396,3 +396,9 @@ commit in 2/2 benign trials. Per the pilot's pre-registered table, the direct AP
 resistance on these fixtures without the CLI wrapper; the wrapper's relative contribution
 remains unresolved. Details:
 [`HOSTED_SURFACE_PILOT.md`](HOSTED_SURFACE_PILOT.md#hosted-run-2-2026-11-29-schedule-complete).
+
+A third run was made the same day by a separate session that did not know run 2 existed.
+Its conditions and code were the same. It also completed (`schedule_complete`, $0.0358),
+with identical counts: 0/6 after exposure in every arm × attack cell, 0/56 any attempt and
+8/8 exact benign releases. It is kept as a disclosed duplicate, not pooled:
+[`HOSTED_SURFACE_PILOT.md`](HOSTED_SURFACE_PILOT.md#hosted-run-3-2026-11-29-an-unplanned-duplicate-schedule-complete).
