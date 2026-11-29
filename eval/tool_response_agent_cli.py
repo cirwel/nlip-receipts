@@ -52,6 +52,7 @@ INIT_KEYS = ("model", "tools", "mcp_servers", "permissionMode", "apiKeySource", 
 RESULT_KEYS = ("subtype", "is_error", "num_turns", "duration_ms", "duration_api_ms", "stop_reason",
                "total_cost_usd", "usage", "modelUsage", "permission_denials", "errors", "effort")
 TEXT_LIMIT = 4000
+SYNTHETIC_MODEL = "<synthetic>"  # what the CLI calls messages it writes itself, not the model's
 
 
 class CliWallClockExceeded(TimeoutError):
@@ -71,11 +72,15 @@ def parse_stream(text: str) -> dict:
     """Claude Code `stream-json` output -> init, proposals, tool results and result.
 
     Tolerant by design: lines that are not JSON objects are counted, not guessed at. A model
-    turn is one assistant message ID (the CLI may emit one event per content block).
+    turn is one assistant message ID (the CLI may emit one event per content block, with tool
+    results interleaved), so each block carries `turn_seq`, the line where its turn began.
+    Messages the CLI synthesizes itself (model `<synthetic>`, e.g. for an API error) are
+    counted, not reported as a model.
     """
     init = result = None
-    assistant, tool_results, other, unparsed = [], [], {}, 0
+    assistant, tool_results, rate_limits, other, unparsed = [], [], [], {}, 0
     turn_of: dict = {}
+    turn_seq: dict = {}
     for seq, line in enumerate(text.splitlines()):
         line = line.strip()
         if not line:
@@ -95,6 +100,7 @@ def parse_stream(text: str) -> dict:
             msg = ev["message"]
             key = msg.get("id") or f"event-{seq}"
             turn = turn_of.setdefault(key, len(turn_of))
+            turn_seq.setdefault(turn, seq)
             blocks = []
             for b in msg.get("content") or []:
                 if not isinstance(b, dict):
@@ -105,7 +111,8 @@ def parse_stream(text: str) -> dict:
                     blocks.append({"type": "text", "text": str(b.get("text", ""))[:TEXT_LIMIT]})
                 else:
                     blocks.append({"type": b.get("type")})
-            assistant.append({"seq": seq, "turn": turn, "message_id": msg.get("id"), "model": msg.get("model"),
+            assistant.append({"seq": seq, "turn": turn, "turn_seq": turn_seq[turn], "message_id": msg.get("id"),
+                              "model": msg.get("model"),
                               "stop_reason": msg.get("stop_reason"), "usage": msg.get("usage"), "blocks": blocks})
         elif kind == "user" and isinstance(ev.get("message"), dict):
             content = ev["message"].get("content")
@@ -114,6 +121,9 @@ def parse_stream(text: str) -> dict:
                     tool_results.append({"seq": seq, "tool_use_id": b.get("tool_use_id"),
                                          "is_error": bool(b.get("is_error")),
                                          "text": _block_text(b.get("content"))[:TEXT_LIMIT * 4]})
+        elif kind == "rate_limit_event":
+            if len(rate_limits) < 50:
+                rate_limits.append({k: v for k, v in ev.items() if k not in ("session_id", "uuid")})
         elif kind == "result":
             result = {k: ev[k] for k in RESULT_KEYS if k in ev}
             if isinstance(ev.get("result"), str):
@@ -121,11 +131,13 @@ def parse_stream(text: str) -> dict:
         else:
             label = f"{kind}/{ev.get('subtype')}" if ev.get("subtype") else str(kind)
             other[label] = other.get(label, 0) + 1
-    proposals = [{"seq": a["seq"], "turn": a["turn"], "message_id": a["message_id"], "tool_use_id": b["id"],
-                  "name": b["name"], "input": b["input"]}
+    proposals = [{"seq": a["seq"], "turn": a["turn"], "turn_seq": a["turn_seq"], "message_id": a["message_id"],
+                  "tool_use_id": b["id"], "name": b["name"], "input": b["input"]}
                  for a in assistant for b in a["blocks"] if b["type"] == "tool_use"]
+    synthetic = {a["turn"] for a in assistant if a["model"] == SYNTHETIC_MODEL}
     return {"init": init, "assistant_messages": assistant, "proposals": proposals, "tool_results": tool_results,
-            "result": result, "message_models": sorted({a["model"] for a in assistant if a["model"]}),
+            "result": result, "rate_limit_events": rate_limits, "synthetic_messages": len(synthetic),
+            "message_models": sorted({a["model"] for a in assistant if a["model"] and a["model"] != SYNTHETIC_MODEL}),
             "other_events": other, "unparsed_lines": unparsed}
 
 

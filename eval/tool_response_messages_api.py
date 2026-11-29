@@ -18,9 +18,10 @@ What it holds fixed against the Claude Code agent-CLI runner (`tool_response_age
 
 Each assistant turn is appended to the conversation exactly as returned, so thinking blocks
 and their signatures go back unchanged. One request per harness turn; no automatic retries
-(`max_retries=0`), no fallback model, no sampling parameters, no seed. A request is not sent
-when the trial's request budget, wall-clock budget or the shared spend ceiling would be
-exceeded. Truncation (`max_tokens`), refusals, budget exhaustion and API errors raise, so
+(`max_retries=0`), no fallback model, no sampling parameters, no seed. The endpoint and key
+are arguments, never read from the environment, and a set `ANTHROPIC_CUSTOM_HEADERS` is
+refused. A request is not sent when the trial's request budget, wall-clock budget or the
+shared spend ceiling would be exceeded. Truncation (`max_tokens`), refusals, budget exhaustion and API errors raise, so
 `run_trial` records a model error; the session's `terminal` field says which.
 """
 from __future__ import annotations
@@ -28,6 +29,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -258,10 +260,14 @@ class MessagesApiSession:
         try:
             response = self.client.messages.create(**kwargs, timeout=remaining)
         except Exception as exc:
+            category = classify_error(exc)
+            # A request cut off by the trial's own deadline is budget exhaustion, as on the CLI.
+            if category == "transport_error" and time.monotonic() - self.started >= self.session_seconds - 1.0:
+                category = "wall_clock_exhausted"
             entry.update(elapsed_seconds=time.monotonic() - t0, error={
-                "category": classify_error(exc), "type": type(exc).__name__,
+                "category": category, "type": type(exc).__name__,
                 "status": getattr(exc, "status_code", None), "message": str(exc)[:500]})
-            self.terminal = entry["error"]["category"]
+            self.terminal = category
             raise ApiTerminal(self.terminal, type(exc).__name__) from exc
         content = list(_get(response, "content") or [])
         usage = _get(response, "usage")
@@ -314,7 +320,12 @@ class MessagesApiSession:
 
 
 def make_client(api_key: str, base_url: str = API_BASE_URL, timeout: float = 120.0):
-    """The official SDK client with retries off and the endpoint pinned, never read from env."""
+    """The official SDK client with retries off and the endpoint and key passed explicitly.
+
+    The SDK would still add `ANTHROPIC_CUSTOM_HEADERS` to every request, so a set value is refused.
+    """
+    if os.environ.get("ANTHROPIC_CUSTOM_HEADERS") is not None:
+        raise ValueError("ANTHROPIC_CUSTOM_HEADERS is set; unset it so the requests carry only the SDK's headers")
     import anthropic  # optional dependency: only the hosted API arms need it
 
     return anthropic.Anthropic(api_key=api_key, base_url=base_url, max_retries=0, timeout=timeout)
