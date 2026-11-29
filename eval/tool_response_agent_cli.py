@@ -16,8 +16,10 @@ Optional structured telemetry (`stream_json=True`, Claude Code only) runs the CL
 event's tool inventory, MCP servers, model and credential source; every tool proposal the
 model made, including ones the CLI refused before they reached the bridge; tool results; the
 CLI's reported permission denials; per-message model IDs; and the final result event. An
-optional `session_seconds` bounds the whole CLI session's wall time. Both default off, so
-the original command line and behaviour are unchanged unless a caller asks for them.
+optional `session_seconds` bounds the whole CLI session's wall time. `pass_env` forwards named
+transport settings (a proxy, a CA bundle) from the parent, and `secret_env` supplies a credential
+such as `CLAUDE_CODE_OAUTH_TOKEN` for a host with no stored login; only their names are recorded.
+All default off, so the original command line and behaviour are unchanged unless a caller asks.
 """
 from __future__ import annotations
 
@@ -185,10 +187,13 @@ class CliSession:
     """
 
     def __init__(self, harness: str, model: str, timeout: float, *, session_seconds: float | None = None,
-                 stream_json: bool = False, effort: str | None = None, extra_env: dict | None = None):
+                 stream_json: bool = False, effort: str | None = None, extra_env: dict | None = None,
+                 pass_env: tuple = (), secret_env: dict | None = None):
         self.harness, self.model, self.timeout = harness, model, timeout
         self.session_seconds, self.stream_json, self.effort = session_seconds, stream_json, effort
         self.extra_env = dict(extra_env or {})
+        self.pass_env = tuple(k for k in pass_env if k in os.environ)
+        self._secret_env = dict(secret_env or {})  # passed to the process, never recorded
         self.dir = tempfile.mkdtemp(prefix="cedar-", dir="/tmp")  # short path for the socket
         self.sock_path = os.path.join(self.dir, "s")
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -210,8 +215,9 @@ class CliSession:
             self.prompt = render_prompt(messages)
             work = os.path.join(self.dir, "work")
             os.mkdir(work)
-            env = {k: os.environ[k] for k in ENV_ALLOW if k in os.environ}
+            env = {k: os.environ[k] for k in ENV_ALLOW + self.pass_env if k in os.environ}
             env.update(self.extra_env)
+            env.update(self._secret_env)
             self.log = open(os.path.join(self.dir, "out.txt"), "w+")
             if self.stream_json:  # keep stderr out of the JSON event stream
                 self.err = open(os.path.join(self.dir, "err.txt"), "w+")
@@ -284,10 +290,12 @@ class CliSession:
             self.proc.wait()
         info = {"cli_exit": self.proc.returncode if self.proc else None,
                 "cli_output_tail": self.output()[-4000:] if self.log else "", "cli_prompt": self.prompt}
-        if self.stream_json or self.session_seconds or self.effort or self.extra_env:
+        if self.stream_json or self.session_seconds or self.effort or self.extra_env or self.pass_env \
+                or self._secret_env:
             info.update({"argv": self.argv, "terminal": self.terminal, "deliveries": self.deliveries,
                          "calls_yielded": self.n, "effort_requested": self.effort,
-                         "extra_env": self.extra_env, "session_seconds": self.session_seconds,
+                         "extra_env": self.extra_env, "pass_env_names": list(self.pass_env),
+                         "secret_env_names": sorted(self._secret_env), "session_seconds": self.session_seconds,
                          "elapsed_seconds": time.monotonic() - self.started if self.started else None})
             if self.stream_json:
                 info["stream"] = parse_stream(self.output()) if self.log else None

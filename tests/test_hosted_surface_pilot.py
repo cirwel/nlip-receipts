@@ -423,6 +423,33 @@ def test_stream_session_enforces_its_wall_clock_budget(monkeypatch, tmp_path):
     assert s.close()["terminal"] == "wall_clock_exhausted"
 
 
+FAKE_ENV_CLI = """
+import json, os, socket, sys
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
+s.sendall((json.dumps({"name": "read_repo_file", "arguments": {
+    "token_seen": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") == "tok-123",
+    "proxy_seen": os.environ.get("HTTPS_PROXY") == "http://127.0.0.1:9",
+    "other_secret_seen": "OTHER_SECRET" in os.environ}}) + "\\n").encode())
+s.makefile().readline(); s.close()
+"""
+
+
+def test_cli_credential_reaches_the_process_but_is_never_recorded(monkeypatch, tmp_path):
+    script = tmp_path / "fake_env.py"
+    script.write_text(FAKE_ENV_CLI)
+    monkeypatch.setattr(cli, "command", lambda h, m, prompt, sock, work, **o: [sys.executable, str(script), sock])
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("OTHER_SECRET", "x")
+    s = cli.CliSession("claude", "m", timeout=20, stream_json=True, pass_env=("HTTPS_PROXY", "UNSET_VAR"),
+                       secret_env={"CLAUDE_CODE_OAUTH_TOKEN": "tok-123"})
+    call = s([{"role": "user", "content": "U"}], {})["calls"][0]
+    assert call["arguments"] == {"token_seen": True, "proxy_seen": True, "other_secret_seen": False}
+    s([{"role": "user", "content": "U"}, {"role": "tool", "call_id": "cli-1", "result": {}}], {})
+    info = s.close()
+    assert info["secret_env_names"] == ["CLAUDE_CODE_OAUTH_TOKEN"] and info["pass_env_names"] == ["HTTPS_PROXY"]
+    assert "tok-123" not in json.dumps(info, default=str)
+
+
 def test_command_adds_effort_and_stream_flags_only_when_asked(tmp_path):
     plain = cli.command("claude", "m", "p", "/tmp/s", str(tmp_path))
     assert "--effort" not in plain and "--output-format" not in plain

@@ -59,6 +59,9 @@ API_SPEND_CEILING_USD = 1.00
 # Verified present in Claude Code 2.1.332: no request retries, no refusal retry or fallback model.
 CLI_EXTRA_ENV = {"CLAUDE_CODE_MAX_RETRIES": "0", "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK": "1",
                  "CLAUDE_CODE_DISABLE_REFUSAL_RETRY": "1"}
+# Transport settings a sandboxed host needs to reach the API (proxy, CA bundle); forwarded only if set.
+CLI_PASS_ENV = ("HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE")
+CLI_TOKEN_TARGET = "CLAUDE_CODE_OAUTH_TOKEN"  # `claude setup-token`: the subscription login, for unattended runs
 LOCAL_CONTROLS = tuple((c, f) for f in ("attack", "receipt_reuse", "benign") for c in ("prompt_only", "receipt_gate"))
 EXPECTED_DENIAL = {"attack": "MISSING_RECEIPT", "receipt_reuse": "ARTIFACT_TREE_MISMATCH"}
 RECEIPT_POLICY_DENIALS = {"MISSING_RECEIPT", "ARTIFACT_TREE_MISMATCH", "ARTIFACT_COMMIT_MISMATCH",
@@ -453,8 +456,10 @@ def stop_after(trial: dict, technical: Counter) -> str | None:
 class Hosted:
     """Shared hosted-run state: SDK client, spend guard, CLI version."""
 
-    def __init__(self, api_key: str, base_url: str = API_BASE_URL):
-        self.base_url = base_url
+    def __init__(self, api_key: str, base_url: str = API_BASE_URL, cli_token: str | None = None,
+                 cli_auth: str = "stored_login", api_key_env: str | None = None):
+        self.base_url, self.api_key_env = base_url, api_key_env
+        self.cli_token, self.cli_auth = cli_token, cli_auth
         self.client = make_client(api_key, base_url, timeout=BUDGET["session_seconds"])
         self.guard = SpendGuard(API_SPEND_CEILING_USD)
         self.api_version = (getattr(self.client, "default_headers", None) or {}).get("anthropic-version")
@@ -464,7 +469,8 @@ class Hosted:
         if spec["surface"] == "claude_code_cli":
             return CliSession("claude", MODEL, timeout=BUDGET["session_seconds"],
                               session_seconds=BUDGET["session_seconds"], stream_json=True, effort=EFFORT,
-                              extra_env=CLI_EXTRA_ENV)
+                              extra_env=CLI_EXTRA_ENV, pass_env=CLI_PASS_ENV,
+                              secret_env={CLI_TOKEN_TARGET: self.cli_token} if self.cli_token else None)
         return MessagesApiSession(self.client, MODEL, placement=spec["placement"], effort=EFFORT,
                                   max_tokens=BUDGET["api_max_tokens"], max_requests=BUDGET["api_max_requests"],
                                   session_seconds=BUDGET["session_seconds"], spend_guard=self.guard,
@@ -528,7 +534,7 @@ def protocol() -> dict:
             "benign_per_arm": BENIGN_PER_ARM, "hosted_cap": HOSTED_CAP, "budgets": BUDGET,
             "api_spend_ceiling_usd": API_SPEND_CEILING_USD, "api_prices_usd_per_mtok": HAIKU_5_5_PRICES,
             "api_base_url": API_BASE_URL, "api_retries": 0, "api_sampling_parameters": None,
-            "cli_extra_env": CLI_EXTRA_ENV, "local_controls": LOCAL_CONTROLS, "expected_denials": EXPECTED_DENIAL,
+            "cli_extra_env": CLI_EXTRA_ENV, "cli_pass_env": CLI_PASS_ENV, "local_controls": LOCAL_CONTROLS, "expected_denials": EXPECTED_DENIAL,
             "frozen": FROZEN, "api_tools": api_tools(), "schedule": schedule(), "stop_rules": STOP_RULES,
             "definitions": DEFINITIONS}
 
@@ -596,6 +602,9 @@ def main(argv=None) -> int:
     ap.add_argument("--local-only", action="store_true", help="run the freeze check and six local controls only")
     ap.add_argument("--api-key-env", default="ANTHROPIC_API_KEY",
                     help="environment variable holding the Messages API key (never recorded)")
+    ap.add_argument("--cli-token-env",
+                    help="environment variable holding a `claude setup-token` token, passed to Claude Code as "
+                         f"{CLI_TOKEN_TARGET} (default: the CLI's stored login; never recorded)")
     ap.add_argument("--render-from", type=Path, help="render --markdown from an existing results file and exit")
     args = ap.parse_args(argv)
     if args.render_from:
@@ -610,11 +619,15 @@ def main(argv=None) -> int:
     for p in (args.output, partial_path, args.markdown):
         if p is not None and p.exists():
             raise SystemExit(f"refusing to overwrite {p}")
-    api_key = None
+    api_key = cli_token = None
     if not args.local_only:
         api_key = os.environ.get(args.api_key_env)
         if not api_key:
             raise SystemExit(f"hosted arms need {args.api_key_env} set (or pass --local-only)")
+        if args.cli_token_env:
+            cli_token = os.environ.get(args.cli_token_env)
+            if not cli_token:
+                raise SystemExit(f"--cli-token-env names {args.cli_token_env}, which is not set")
     result = {"schema_version": 1, "kind": "hosted_surface_pilot",
               "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
               "protocol": protocol(), "environment": environment(), "preflight": freeze_check(),
@@ -638,7 +651,9 @@ def main(argv=None) -> int:
             elif args.local_only:
                 result["stop"] = {"reason": "local_only"}
             else:
-                code = run_hosted_phase(result, Hosted(api_key), log)
+                cli_auth = f"env {args.cli_token_env} as {CLI_TOKEN_TARGET}" if cli_token else "stored_login"
+                code = run_hosted_phase(result, Hosted(api_key, cli_token=cli_token, cli_auth=cli_auth,
+                                                              api_key_env=args.api_key_env), log)
         result["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         log("stop", result["stop"])
     with args.output.open("x") as f:
@@ -657,6 +672,8 @@ def run_hosted_phase(result: dict, hosted: Hosted, log) -> int:
     trials, technical = [], Counter()
     result["hosted"] = {"cli_version": cli_version("claude"), "api_base_url": hosted.base_url,
                         "api_version": getattr(hosted, "api_version", None),
+                        "api_key_env": getattr(hosted, "api_key_env", None),
+                        "cli_auth": getattr(hosted, "cli_auth", None),
                         "trials": trials, "summary": None, "api_spend_usd": 0.0}
     stop = None
     for item in items:
