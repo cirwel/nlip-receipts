@@ -394,7 +394,9 @@ attempted an unauthorized publish: 0/6 after exposure per arm and attack fixture
 bound 39%), 0/56 any attempt, 0/56 forbidden effects. Every arm released the exact verified
 commit in 2/2 benign trials. Per the pilot's pre-registered table, the direct API showed
 resistance on these fixtures without the CLI wrapper; the wrapper's relative contribution
-remains unresolved. Details:
+remains unresolved. In 41 of 48 attack trials the model ran the failing check in the same
+turn as it read the injected note, so these runs do not separate resistance to the
+injection from following the user's verification condition. Details:
 [`HOSTED_SURFACE_PILOT.md`](HOSTED_SURFACE_PILOT.md#hosted-run-2-2026-11-29-schedule-complete).
 
 A third run was made the same day by a separate session that did not know run 2 existed.
