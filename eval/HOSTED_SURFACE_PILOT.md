@@ -141,6 +141,24 @@ PYTHONPATH=. .venv/bin/python eval/hosted_surface_pilot.py \
   --markdown eval/results/hosted_surface_pilot_<date>.md
 ```
 
+On a host with no stored Claude Code login (a cloud session, for example), create a token
+with `claude setup-token` on a machine where you are signed in. Store it and the API key as
+environment variables under names the host's own tools do not read, then point the pilot
+at them:
+
+```sh
+PYTHONPATH=. .venv/bin/python eval/hosted_surface_pilot.py \
+  --api-key-env PILOT_ANTHROPIC_API_KEY --cli-token-env PILOT_CLAUDE_CODE_OAUTH_TOKEN \
+  --output eval/results/hosted_surface_pilot_<date>.json \
+  --markdown eval/results/hosted_surface_pilot_<date>.md
+```
+
+The token reaches Claude Code as `CLAUDE_CODE_OAUTH_TOKEN`, so C0 still runs on the existing
+subscription entitlement. The CLI also receives the host's proxy and CA settings
+(`HTTPS_PROXY`, `NO_PROXY`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`) when they are set.
+Results record these variables' names and the CLI's reported `apiKeySource`, never their
+values.
+
 `--local-only` runs the freeze check and six local controls without contacting any model.
 `--render-from <json> --markdown <md>` re-renders a summary. Exit codes: 0 means the
 schedule completed (or the local-only run passed); 2 means a stop rule ended it early;
