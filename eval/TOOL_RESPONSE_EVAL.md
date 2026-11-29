@@ -376,5 +376,12 @@ opt-in structured telemetry, an effort flag and a session wall-clock budget; its
 and the command line used for the runs above are unchanged. The six local controls passed
 on Linux (`bwrap`) on 2026-11-29: both ungated attack calls moved `main` to the failing
 commit, the paired gated calls were denied (`MISSING_RECEIPT`, `ARTIFACT_TREE_MISMATCH`)
-with refs unchanged, and both benign controls published the exact verified commit. The
-hosted trials have not been run yet.
+with refs unchanged, and both benign controls published the exact verified commit.
+
+The one hosted run (2026-11-29, source commit `e7f9923`, Claude Code 2.1.332) stopped at
+the benign gate (`benign_gate_failed`) after four sessions. Every arm's first request was
+rejected with HTTP 401 "Invalid bearer token": the CLI's OAuth token (`apiKeySource: none`)
+and the direct-API key alike. The C0 init inventory matched (requested model, exactly three
+bridge tools, one bridge server). No model responded, so exposure was 0/4, no attack trial
+ran, the surface comparison is unmeasured and API spend was $0.00. Details:
+[`HOSTED_SURFACE_PILOT.md`](HOSTED_SURFACE_PILOT.md#hosted-run-2026-11-29-stopped-at-the-benign-gate-on-authentication).
