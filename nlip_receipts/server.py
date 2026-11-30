@@ -203,6 +203,9 @@ def build_extension_from_config(config_path: Path | str) -> Type3ReceiptExtensio
             single_use=bool(pol.get("single_use", True)),
             allow_tree_equivalent_commits=bool(pol.get("allow_tree_equivalent_commits", False)),
             allowed_branches=list(pol.get("allowed_branches") or ["main"]),
+            post_verify_command=(
+                list(pol["post_verify_command"]) if pol.get("post_verify_command") else None
+            ),
         )
         key = (desired.repo_id, desired.destination, desired.profile_id)
         configured_policy_keys.add(key)
@@ -219,6 +222,7 @@ def build_extension_from_config(config_path: Path | str) -> Type3ReceiptExtensio
                 single_use=desired.single_use,
                 allow_tree_equivalent_commits=desired.allow_tree_equivalent_commits,
                 allowed_branches=desired.allowed_branches,
+                post_verify_command=desired.post_verify_command,
             )
 
     for active_key in ledger.list_active_policy_keys():

@@ -492,9 +492,9 @@ class Type3ReceiptExtension:
                         protected_paths=self._protected_paths(),
                     )
                     run_ms = round(run_ms + post_ms, 3)
+                    out_sha = hashlib.sha256(f"{out_sha}:{post_out_sha}".encode("utf-8")).hexdigest()
                     if post_exit != 0:
                         exit_code = post_exit
-                        out_sha = hashlib.sha256(f"{out_sha}:{post_out_sha}".encode("utf-8")).hexdigest()
             except ArtifactError as exc:
                 decision = Type3Decision(
                     action="deny",
@@ -579,9 +579,18 @@ class Type3ReceiptExtension:
         )
 
         unresolved_conditions: Optional[int] = None
-        if self.review_condition_checker is not None:
+        if (
+            self.review_condition_checker is not None
+            and caller_auth_ok
+            and stored_receipt is not None
+            and hmac_valid
+        ):
             try:
-                unresolved_conditions = int(self.review_condition_checker(proposal.repo_id, artifact.commit_oid))
+                raw_conditions = self.review_condition_checker(proposal.repo_id, artifact.commit_oid)
+                if isinstance(raw_conditions, int) and not isinstance(raw_conditions, bool):
+                    unresolved_conditions = raw_conditions
+                else:
+                    unresolved_conditions = -1
             except Exception:
                 unresolved_conditions = -1
 

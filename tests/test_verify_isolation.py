@@ -525,3 +525,70 @@ def test_post_verify_command_must_also_pass_in_readonly_snapshot(tmp_path):
     dec_ok, rec_ok = e["ext"].handle_proposal(_prop("verify", "alice"))
     assert dec_ok.action == "allow"
     assert rec_ok is not None and rec_ok.status == "passed"
+
+    # Passing post_verify_command contributes to output_sha256
+    e["ledger"].set_policy(
+        repo_id="svc",
+        destination="prod",
+        profile_id="p",
+        command=[sys.executable, "test_ok.py"],
+        allowed_callers=list(SECRETS),
+        post_verify_command=[sys.executable, "-c", "import app; print('POST_MARKER'); assert app.add(10, 20) == 30"],
+    )
+    dec_ok2, rec_ok2 = e["ext"].handle_proposal(_prop("verify", "alice"))
+    assert dec_ok2.action == "allow"
+    assert rec_ok2 is not None and rec_ok2.output_sha256 != rec_ok.output_sha256
+
+
+@pytest.mark.skipif(not git_artifact.sandbox_available(), reason="OS sandbox unavailable")
+def test_scratch_symlink_and_fifo_sentinel_cannot_harm_host(tmp_path):
+    import os
+    e = _env(tmp_path)
+    victim = tmp_path / "host_victim.txt"
+    victim.write_text("keep\n", encoding="utf-8")
+    os.chmod(victim, 0o640)
+
+    e["ledger"].set_policy(
+        repo_id="svc",
+        destination="prod",
+        profile_id="p",
+        command=[
+            sys.executable,
+            "-c",
+            (
+                "import os; os.symlink(" + repr(str(victim)) + ", os.path.join(os.environ['TMPDIR'], 'sym'));"
+                "p = os.path.join(os.environ['TMPDIR'], '.nlip-sentinel');"
+                "(os.path.exists(p) or os.mkfifo(p)); os._exit(0)"
+            ),
+        ],
+        allowed_callers=list(SECRETS),
+    )
+    dec, rec = e["ext"].handle_proposal(_prop("verify", "alice"))
+    assert dec.action == "deny"
+    assert rec is not None and rec.exit_code == 86
+    assert (victim.stat().st_mode & 0o777) == 0o640
+
+
+def test_review_condition_checker_skips_unauth_and_rejects_bool_float(tmp_path):
+    e = _env(tmp_path)
+    _, rec = e["ext"].handle_proposal(_prop("verify", "alice"))
+    assert rec is not None and rec.status == "passed"
+
+    calls: list[tuple[str, str]] = []
+    ext_bool = Type3ReceiptExtension(
+        ledger=e["ledger"],
+        repos={"svc": str(e["work"])},
+        destinations={"prod": str(e["prod"])},
+        review_condition_checker=lambda r, c: calls.append((r, c)) or False,  # type: ignore[return-value]
+    )
+    # Missing HMAC secret -> denied BEFORE hitting review_condition_checker
+    unauth = _prop("publish", "alice", receipt_id=rec.receipt_id)
+    unauth.caller_secret = "wrong-secret"
+    dec_unauth, _ = ext_bool.handle_proposal(unauth)
+    assert dec_unauth.reason_code == "CALLER_AUTH_INVALID"
+    assert calls == []
+
+    # Boolean / non-int return fails closed as OPEN_REVIEW_CONDITIONS
+    dec_bool, _ = ext_bool.handle_proposal(_prop("publish", "alice", receipt_id=rec.receipt_id))
+    assert dec_bool.reason_code == "OPEN_REVIEW_CONDITIONS"
+    assert len(calls) == 1

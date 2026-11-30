@@ -20,6 +20,7 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -568,10 +569,18 @@ token_path = sys.argv[1]
 token_val = sys.argv[2]
 target = sys.argv[3:]
 exit_code = 0
+cwd = os.getcwd()
 try:
     if target[0] == "-m":
+        if cwd not in sys.path:
+            sys.path.insert(0, cwd)
         sys.argv = [target[1], *target[2:]]
         runpy.run_module(target[1], run_name="__main__", alter_sys=True)
+    elif target[0] == "-c":
+        if cwd not in sys.path:
+            sys.path.insert(0, cwd)
+        sys.argv = ["-c", *target[2:]]
+        exec(compile(target[1], "<string>", "exec"), {"__name__": "__main__"})
     else:
         sys.argv = target
         script_dir = os.path.dirname(os.path.abspath(target[0]))
@@ -582,7 +591,7 @@ except SystemExit as exc:
     code = exc.code
     if code is None:
         exit_code = 0
-    elif isinstance(code, int):
+    elif isinstance(code, int) and not isinstance(code, bool):
         exit_code = code
     else:
         if code:
@@ -603,30 +612,60 @@ def _should_wrap_python_completion(command: list[str]) -> bool:
         return False
     if command[1] == "-m":
         return len(command) >= 3 and not command[2].startswith("-")
+    if command[1] == "-c":
+        return len(command) >= 3
     return not command[1].startswith("-")
 
 
 def _set_readonly_tree(root: str) -> None:
-    for cur, _dirs, files in os.walk(root):
+    for cur, _dirs, files in os.walk(root, followlinks=False):
         for fname in files:
             fpath = os.path.join(cur, fname)
+            if os.path.islink(fpath):
+                continue
             mode = os.lstat(fpath).st_mode
             os.chmod(fpath, 0o555 if (mode & 0o100) else 0o444)
-    for cur, _dirs, _files in os.walk(root, topdown=False):
-        os.chmod(cur, 0o555)
+    for cur, _dirs, _files in os.walk(root, topdown=False, followlinks=False):
+        if not os.path.islink(cur):
+            os.chmod(cur, 0o555)
 
 
 def _restore_writable_tree(root: str) -> None:
-    for cur, _dirs, files in os.walk(root, topdown=True):
+    for cur, _dirs, files in os.walk(root, topdown=True, followlinks=False):
+        if os.path.islink(cur):
+            continue
         try:
             os.chmod(cur, 0o700)
         except OSError:
             pass
         for fname in files:
+            fpath = os.path.join(cur, fname)
+            if os.path.islink(fpath):
+                continue
             try:
-                os.chmod(os.path.join(cur, fname), 0o600)
+                os.chmod(fpath, 0o600)
             except OSError:
                 pass
+
+
+def _read_sentinel_token(path: str) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return ""
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 256:
+            return ""
+        return os.read(fd, 256).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def run_verification_in_snapshot(
@@ -694,12 +733,10 @@ def run_verification_in_snapshot(
         expected_token: str | None = None
         if sandbox == "required" and _should_wrap_python_completion(command):
             runner_dir = os.path.join(scratch_real, ".nlip-runner")
-            os.makedirs(runner_dir, mode=0o755, exist_ok=True)
+            os.makedirs(runner_dir, mode=0o700, exist_ok=True)
             runner_path = os.path.join(runner_dir, "run.py")
             with open(runner_path, "w", encoding="utf-8") as rf:
                 rf.write(_PYTHON_COMPLETION_RUNNER)
-            os.chmod(runner_path, 0o444)
-            os.chmod(runner_dir, 0o555)
             sentinel_path = os.path.join(scratch_real, ".nlip-sentinel")
             expected_token = secrets.token_hex(32)
             exec_command = [command[0], runner_path, sentinel_path, expected_token, *command[1:]]
@@ -759,17 +796,13 @@ def run_verification_in_snapshot(
                 except OSError:
                     pass
             if exit_code == 0 and sentinel_path is not None and expected_token is not None:
-                try:
-                    actual_token = open(sentinel_path, "r", encoding="utf-8").read()
-                except OSError:
-                    actual_token = ""
+                actual_token = _read_sentinel_token(sentinel_path)
                 if not hmac.compare_digest(actual_token, expected_token):
                     exit_code = 86
                     output_bytes += b"\n[nlip-se] verification exited 0 without runner completion proof"
             duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         finally:
             _restore_writable_tree(snap_real)
-            _restore_writable_tree(scratch_real)
 
     output_sha256 = hashlib.sha256(output_bytes).hexdigest()
     return exit_code, duration_ms, output_sha256, command_sha256, env_fingerprint
