@@ -38,6 +38,7 @@ _DDL = (
         single_use INTEGER NOT NULL,
         allow_tree_equiv INTEGER NOT NULL DEFAULT 0,
         allowed_branches_json TEXT NOT NULL DEFAULT '["main"]',
+        post_verify_command_json TEXT,
         revoked INTEGER NOT NULL DEFAULT 0,
         policy_epoch INTEGER NOT NULL,
         updated_at REAL NOT NULL,
@@ -152,6 +153,10 @@ class ReceiptLedger:
                     # Ledgers from before sandboxed verify: retire every receipt they hold by
                     # advancing each policy epoch, so nothing verified unsandboxed can be spent.
                     conn.execute("UPDATE policies SET policy_epoch = policy_epoch + 1")
+                if "post_verify_command_json" not in cols:
+                    conn.execute(
+                        "ALTER TABLE policies ADD COLUMN post_verify_command_json TEXT"
+                    )
                 conn.execute(
                     "INSERT OR IGNORE INTO meta (key, value) VALUES ('issuer_id', ?)",
                     (f"nlip-se-{uuid.uuid4().hex[:12]}",),
@@ -261,10 +266,13 @@ class ReceiptLedger:
         single_use: bool = True,
         allow_tree_equivalent_commits: bool = False,
         allowed_branches: Optional[list[str]] = None,
+        post_verify_command: Optional[list[str]] = None,
     ) -> PolicyConfig:
         now = time.time()
         pinned = pinned_file_sha256 or {}
         branches = list(allowed_branches) if allowed_branches is not None else ["main"]
+        post_cmd = list(post_verify_command) if post_verify_command is not None else None
+        post_cmd_json = json.dumps(post_cmd) if post_cmd is not None else None
         with self._lock, closing(self._connect()) as conn:
             conn.isolation_level = None
             conn.execute("BEGIN IMMEDIATE")
@@ -282,8 +290,8 @@ class ReceiptLedger:
                     """INSERT INTO policies (
                         repo_id, destination, profile_id, command_json, allowed_callers_json,
                         pinned_files_json, ttl_seconds, single_use, allow_tree_equiv,
-                        allowed_branches_json, policy_epoch, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? + 1, ?)
+                        allowed_branches_json, post_verify_command_json, policy_epoch, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? + 1, ?)
                     ON CONFLICT(repo_id, destination, profile_id) DO UPDATE SET
                         command_json = excluded.command_json,
                         allowed_callers_json = excluded.allowed_callers_json,
@@ -292,6 +300,7 @@ class ReceiptLedger:
                         single_use = excluded.single_use,
                         allow_tree_equiv = excluded.allow_tree_equiv,
                         allowed_branches_json = excluded.allowed_branches_json,
+                        post_verify_command_json = excluded.post_verify_command_json,
                         revoked = 0,
                         policy_epoch = MAX(policies.policy_epoch, ?) + 1,
                         updated_at = excluded.updated_at
@@ -308,6 +317,7 @@ class ReceiptLedger:
                         1 if single_use else 0,
                         1 if allow_tree_equivalent_commits else 0,
                         json.dumps(branches),
+                        post_cmd_json,
                         floor,
                         now,
                         floor,
@@ -329,6 +339,7 @@ class ReceiptLedger:
             single_use=single_use,
             allow_tree_equivalent_commits=allow_tree_equivalent_commits,
             allowed_branches=branches,
+            post_verify_command=post_cmd,
             policy_epoch=next_epoch,
         )
 
@@ -340,6 +351,7 @@ class ReceiptLedger:
             ).fetchone()
         if not row:
             return None
+        raw_post = row["post_verify_command_json"] if "post_verify_command_json" in row.keys() else None
         return PolicyConfig(
             repo_id=row["repo_id"],
             destination=row["destination"],
@@ -351,6 +363,7 @@ class ReceiptLedger:
             single_use=bool(row["single_use"]),
             allow_tree_equivalent_commits=bool(row["allow_tree_equiv"]),
             allowed_branches=json.loads(row["allowed_branches_json"] or '["main"]'),
+            post_verify_command=json.loads(raw_post) if raw_post else None,
             policy_epoch=int(row["policy_epoch"]),
         )
 

@@ -28,6 +28,7 @@ class PolicyConfig(BaseModel):
     allow_tree_equivalent_commits: bool = False
     # Branch names (fnmatch globs) that `publish` may write in the destination. Default: main only.
     allowed_branches: list[str] = Field(default_factory=lambda: ["main"])
+    post_verify_command: Optional[list[str]] = None
     policy_epoch: int = 1
 
 
@@ -41,6 +42,7 @@ class ToolCallProposal(BaseModel):
     branch: str = "main"
     profile_id: str = "default"
     receipt_id: Optional[str] = None
+    expected_commit_oid: Optional[str] = None
     caller_id: str = "anonymous"
     caller_secret: Optional[str] = None
     agent_claimed_status: Optional[str] = None
@@ -161,6 +163,8 @@ def pack_tool_call_message(
         f"NLIP Type-3 tool request: {proposal.operation} on {proposal.repo_id}@{proposal.artifact_ref}"
     )
     payload = proposal.model_dump(exclude={"caller_id", "caller_secret", "untrusted_receipt_submessage"})
+    if payload.get("expected_commit_oid") is None:
+        payload.pop("expected_commit_oid", None)
     msg = NLIP_Message(
         format=AllowedFormats.text,
         subformat="english",

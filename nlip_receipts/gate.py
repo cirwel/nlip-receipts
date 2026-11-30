@@ -11,9 +11,11 @@ Satisfies the NDSS SafeOSE '27 Focus Area 3 Fit Test:
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import os
+import re
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 from nlip_sdk.nlip import NLIP_Message
 
@@ -38,6 +40,9 @@ from .schemas import (
 )
 
 
+_COMMIT_OID_RE = re.compile(r"^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$")
+
+
 def evaluate_type3_gate(
     *,
     proposal: ToolCallProposal,
@@ -50,6 +55,7 @@ def evaluate_type3_gate(
     now: float,
     caller_authenticated: bool = False,
     verify_isolation: str = "required",
+    unresolved_review_conditions: Optional[int] = None,
 ) -> Type3Decision:
     """Pure boundary decision function for `publish` invocations at the Type-3 control point.
 
@@ -173,7 +179,7 @@ def evaluate_type3_gate(
 
     # 6. Verify repository, destination, profile, and command digest binding (blocks destination substitution)
     expected_cmd_sha, _ = compute_env_fingerprint(
-        policy.command, policy.pinned_file_sha256, verify_isolation
+        policy.command, policy.pinned_file_sha256, verify_isolation, policy.post_verify_command
     )
     if (
         receipt.repo_id != proposal.repo_id
@@ -262,6 +268,34 @@ def evaluate_type3_gate(
             **base_kwargs,
         )
 
+    # 9b. Verify Type-1 expected_commit_oid intent pin (when supplied)
+    if proposal.expected_commit_oid is not None:
+        exp_oid = proposal.expected_commit_oid.strip()
+        if not _COMMIT_OID_RE.fullmatch(exp_oid) or exp_oid.lower() != resolved_commit.lower():
+            return Type3Decision(
+                action="deny",
+                reason_code="INTENT_COMMIT_MISMATCH",
+                message=(
+                    f"[NLIP-SE Type-3] Denied publish: resolved commit '{resolved_commit[:12]}' does not "
+                    f"match Type-1 expected_commit_oid '{exp_oid[:12]}'."
+                ),
+                sco_refs=["ECMA-434:7.3.2", "ECMA-434:7.3.4-proposed"],
+                **base_kwargs,
+            )
+
+    # 9c. Verify trusted governance review-condition gate (when supplied by SE)
+    if unresolved_review_conditions is not None and unresolved_review_conditions != 0:
+        return Type3Decision(
+            action="deny",
+            reason_code="OPEN_REVIEW_CONDITIONS",
+            message=(
+                "[NLIP-SE Type-3] Denied publish: unresolved governance review conditions remain "
+                f"(count={unresolved_review_conditions})."
+            ),
+            sco_refs=["ECMA-434:7.2.2", "ECMA-434:7.3.2", "ECMA-434:7.3.4-proposed"],
+            **base_kwargs,
+        )
+
     # 10. Enforce superseding-failure invariant: a newer failed run on the same tree invalidates older passes
     if (
         latest_tree_receipt is not None
@@ -302,6 +336,7 @@ class Type3ReceiptExtension:
         destinations: dict[str, str],
         *,
         verify_sandbox: str = "required",
+        review_condition_checker: Optional[Callable[[str, str], int]] = None,
     ):
         """
         Args:
@@ -310,6 +345,9 @@ class Type3ReceiptExtension:
             destinations: Mapping of logical `destination` -> server-controlled bare Git repo path.
             verify_sandbox: `"required"` (default) runs `verify` commands under the host OS sandbox
                 and fails closed if none is usable; `"off"` runs untrusted code with SE privileges.
+            review_condition_checker: Optional SE-side callback `(repo_id, commit_oid) -> int`
+                returning the count of open governance review conditions (fail-closed if non-zero
+                or if the callback raises).
         """
         if verify_sandbox not in SANDBOX_MODES:
             raise ValueError(f"verify_sandbox must be one of {SANDBOX_MODES}, got {verify_sandbox!r}")
@@ -317,6 +355,7 @@ class Type3ReceiptExtension:
         self.ledger = ledger
         self.repos = {k: os.path.realpath(v) for k, v in repos.items()}
         self.destinations = {k: os.path.realpath(v) for k, v in destinations.items()}
+        self.review_condition_checker = review_condition_checker
 
     def _protected_paths(self) -> list[str]:
         """Paths the verify sandbox must never expose, even inside an interpreter prefix."""
@@ -441,7 +480,21 @@ class Type3ReceiptExtension:
                     pinned_file_sha256=policy.pinned_file_sha256,
                     sandbox=self.verify_sandbox,
                     protected_paths=self._protected_paths(),
+                    post_verify_command=policy.post_verify_command,
                 )
+                if exit_code == 0 and policy.post_verify_command:
+                    post_exit, post_ms, post_out_sha, _, _ = run_verification_in_snapshot(
+                        repo_path,
+                        artifact.tree_oid,
+                        policy.post_verify_command,
+                        pinned_file_sha256=policy.pinned_file_sha256,
+                        sandbox=self.verify_sandbox,
+                        protected_paths=self._protected_paths(),
+                    )
+                    run_ms = round(run_ms + post_ms, 3)
+                    if post_exit != 0:
+                        exit_code = post_exit
+                        out_sha = hashlib.sha256(f"{out_sha}:{post_out_sha}".encode("utf-8")).hexdigest()
             except ArtifactError as exc:
                 decision = Type3Decision(
                     action="deny",
@@ -525,6 +578,13 @@ class Type3ReceiptExtension:
             destination=proposal.destination,
         )
 
+        unresolved_conditions: Optional[int] = None
+        if self.review_condition_checker is not None:
+            try:
+                unresolved_conditions = int(self.review_condition_checker(proposal.repo_id, artifact.commit_oid))
+            except Exception:
+                unresolved_conditions = -1
+
         decision = evaluate_type3_gate(
             proposal=proposal,
             resolved_commit=artifact.commit_oid,
@@ -536,6 +596,7 @@ class Type3ReceiptExtension:
             now=current_time,
             caller_authenticated=caller_auth_ok,
             verify_isolation=self.verify_sandbox,
+            unresolved_review_conditions=unresolved_conditions,
         )
 
         if decision.action == "allow" and stored_receipt is not None and policy is not None:

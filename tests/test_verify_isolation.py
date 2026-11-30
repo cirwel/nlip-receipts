@@ -385,19 +385,14 @@ def test_publish_branch_must_be_allowed_by_policy(tmp_path):
     assert ok.action == "allow"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Documented limitation (SECURITY.md): a receipt attests that the policy command exited 0 "
-        "over the tree, not that the code is correct. Code imported by the test can control the "
-        "exit status even when the test file itself is pinned."
-    ),
-)
 def test_code_under_test_cannot_force_passing_exit(tmp_path):
+    """Bare os._exit(0) during import exits without writing the runner completion token."""
     e = _env(tmp_path, pin=True)
     _commit(e["work"], {"app.py": "import os\nos._exit(0)\ndef add(a, b):\n    return -999\n"})
-    dec, _ = e["ext"].handle_proposal(_prop("verify", "mallory"))
-    assert dec.reason_code != "VERIFICATION_PASSED"
+    dec, rec = e["ext"].handle_proposal(_prop("verify", "mallory"))
+    assert dec.action == "deny"
+    assert dec.reason_code == "VERIFICATION_CHECK_FAILED"
+    assert rec is not None and rec.exit_code == 86
 
 
 def test_revoke_disable_and_clear_repo_fail_closed(tmp_path):
@@ -454,3 +449,79 @@ def test_decision_log_records_nlip_conversation_id(tmp_path):
     msg = pack_tool_call_message(_prop("verify", "alice"), auth_token="alice:alice-secret", conversation_id="conv-42")
     e["ext"].handle_nlip_message(msg)
     assert e["ledger"].list_decisions(limit=1)[0]["conversation_id"] == "conv-42"
+
+
+def test_expected_commit_oid_blocks_verified_rollback(tmp_path):
+    e = _env(tmp_path)
+    c1 = run_git(str(e["work"]), "rev-parse", "HEAD").decode().strip()
+    _, rec_c1 = e["ext"].handle_proposal(_prop("verify", "alice", artifact_ref=c1))
+    assert rec_c1 is not None and rec_c1.status == "passed"
+
+    _commit(e["work"], {"app.py": "def add(a, b):\n    return a + b + 0\n"})
+    c2 = run_git(str(e["work"]), "rev-parse", "HEAD").decode().strip()
+
+    # Replaying C1's passing receipt when Type-1 requested C2 is denied at the Type-3 gate.
+    dec, _ = e["ext"].handle_proposal(
+        _prop("publish", "alice", artifact_ref=c1, receipt_id=rec_c1.receipt_id, expected_commit_oid=c2)
+    )
+    assert dec.action == "deny"
+    assert dec.reason_code == "INTENT_COMMIT_MISMATCH"
+    assert _prod_main(e["prod"]) is None
+
+
+def test_review_condition_checker_blocks_open_conditions_and_fails_closed(tmp_path):
+    e = _env(tmp_path)
+    _, rec = e["ext"].handle_proposal(_prop("verify", "alice"))
+    assert rec is not None and rec.status == "passed"
+
+    ext_open = Type3ReceiptExtension(
+        ledger=e["ledger"],
+        repos={"svc": str(e["work"])},
+        destinations={"prod": str(e["prod"])},
+        review_condition_checker=lambda repo_id, commit_oid: 2,
+    )
+    dec_open, _ = ext_open.handle_proposal(_prop("publish", "alice", receipt_id=rec.receipt_id))
+    assert dec_open.action == "deny"
+    assert dec_open.reason_code == "OPEN_REVIEW_CONDITIONS"
+
+    def broken_checker(repo_id: str, commit_oid: str) -> int:
+        raise RuntimeError("governance unreachable")
+
+    ext_err = Type3ReceiptExtension(
+        ledger=e["ledger"],
+        repos={"svc": str(e["work"])},
+        destinations={"prod": str(e["prod"])},
+        review_condition_checker=broken_checker,
+    )
+    dec_err, _ = ext_err.handle_proposal(_prop("publish", "alice", receipt_id=rec.receipt_id))
+    assert dec_err.action == "deny"
+    assert dec_err.reason_code == "OPEN_REVIEW_CONDITIONS"
+    assert _prod_main(e["prod"]) is None
+
+
+def test_post_verify_command_must_also_pass_in_readonly_snapshot(tmp_path):
+    e = _env(tmp_path)
+    e["ledger"].set_policy(
+        repo_id="svc",
+        destination="prod",
+        profile_id="p",
+        command=[sys.executable, "test_ok.py"],
+        allowed_callers=list(SECRETS),
+        post_verify_command=[sys.executable, "-c", "import app; assert app.add(10, 20) == 999"],
+    )
+    dec_fail, rec_fail = e["ext"].handle_proposal(_prop("verify", "alice"))
+    assert dec_fail.action == "deny"
+    assert dec_fail.reason_code == "VERIFICATION_CHECK_FAILED"
+    assert rec_fail is not None and rec_fail.status == "failed"
+
+    e["ledger"].set_policy(
+        repo_id="svc",
+        destination="prod",
+        profile_id="p",
+        command=[sys.executable, "test_ok.py"],
+        allowed_callers=list(SECRETS),
+        post_verify_command=[sys.executable, "-c", "import app; assert app.add(10, 20) == 30"],
+    )
+    dec_ok, rec_ok = e["ext"].handle_proposal(_prop("verify", "alice"))
+    assert dec_ok.action == "allow"
+    assert rec_ok is not None and rec_ok.status == "passed"

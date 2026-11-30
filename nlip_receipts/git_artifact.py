@@ -13,9 +13,11 @@ extending them with:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import io
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -65,14 +67,14 @@ _DARWIN_PROFILE = """(version 1)
 (deny process-info* (target others))
 (deny file-write*)
 (allow file-write*
-  (subpath {snap})
+  {write_allows}
   (literal "/dev/null")
   (literal "/dev/zero")
   (literal "/dev/tty")
   (literal "/dev/dtracehelper")
   (regex #"^/dev/fd/"))
 (deny file-read* {private})
-(allow file-read* (subpath {snap}) {prefixes})
+(allow file-read* {read_allows} {prefixes})
 (allow file-read-metadata {ancestors})
 """
 
@@ -82,17 +84,24 @@ def _sbpl_string(path: str) -> str:
 
 
 def _sandbox_argv(
-    command: list[str], snap_dir: str, protected_paths: Sequence[str] = ()
+    command: list[str],
+    snap_dir: str,
+    protected_paths: Sequence[str] = (),
+    *,
+    scratch_dir: str | None = None,
 ) -> list[str] | None:
     """Wrap `command` in the host's OS sandbox, or return None if no backend is installed.
 
+    When `scratch_dir` is provided, `snap_dir` is mounted read-only and writes go only to
+    `scratch_dir` (`bwrap --ro-bind` / `sandbox-exec` omitting `snap` from `file-write*`).
     `protected_paths` (the ledger, source repositories, destinations) stay unreadable even when
     they sit inside an exposed interpreter prefix. Raises SandboxUnavailable if an interpreter
     prefix is too broad to expose (a home directory or a top-level directory), if a protected
-    path overlaps the snapshot or contains the interpreter or the verify executable, or (Linux)
-    if a protected path that must be masked does not exist.
+    path overlaps the snapshot or scratch directory or contains the interpreter or the verify
+    executable, or (Linux) if a protected path that must be masked does not exist.
     """
     snap = os.path.realpath(snap_dir)
+    scratch = os.path.realpath(scratch_dir) if scratch_dir is not None else None
     mounts = _interpreter_mounts(command)
     protected = sorted({os.path.realpath(p) for p in protected_paths if p})
     # Hiding a protected path would also hide an interpreter or executable installed under it,
@@ -106,7 +115,9 @@ def _sandbox_argv(
             needed |= {os.path.abspath(resolved), os.path.realpath(resolved)}
     for path in protected:
         if _is_within(path, snap) or _is_within(snap, path):
-            raise SandboxUnavailable("protected path overlaps the writable snapshot")
+            raise SandboxUnavailable("protected path overlaps the verification snapshot")
+        if scratch is not None and (_is_within(path, scratch) or _is_within(scratch, path)):
+            raise SandboxUnavailable("protected path overlaps the writable scratch directory")
         for prefix in sorted(needed):
             if _is_within(prefix, path):
                 raise SandboxUnavailable(
@@ -116,8 +127,11 @@ def _sandbox_argv(
     if sys.platform == "darwin":
         exe = shutil.which("sandbox-exec")
         if exe:
+            write_target = scratch if scratch is not None else snap
+            read_targets = [snap, scratch] if scratch is not None else [snap]
             profile = _DARWIN_PROFILE.format(
-                snap=_sbpl_string(snap),
+                write_allows=f"(subpath {_sbpl_string(write_target)})",
+                read_allows=" ".join(f"(subpath {_sbpl_string(p)})" for p in read_targets),
                 mach=" ".join(f"(global-name {_sbpl_string(n)})" for n in _DARWIN_MACH_ALLOW),
                 private=" ".join(f"(subpath {_sbpl_string(p)})" for p in _DARWIN_PRIVATE_ROOTS),
                 prefixes=" ".join(f"(subpath {_sbpl_string(src)})" for src, _ in mounts),
@@ -125,7 +139,7 @@ def _sandbox_argv(
                 # code cannot probe whether other files under user directories exist.
                 ancestors=" ".join(
                     f"(literal {_sbpl_string(a)})"
-                    for a in _ancestors([snap, *(src for src, _ in mounts), *(dest for _, dest in mounts)])
+                    for a in _ancestors([*read_targets, *(src for src, _ in mounts), *(dest for _, dest in mounts)])
                 ),
             )
             if protected:
@@ -186,15 +200,18 @@ def _sandbox_argv(
             for path in sorted(masks, key=lambda p: (p.count("/"), p)):
                 if any(_is_within(path, parent) for parent in hidden_dirs):
                     continue
-                if _is_within(snap, path):
-                    raise SandboxUnavailable("protected mount alias overlaps the writable snapshot")
+                if _is_within(snap, path) or (scratch is not None and _is_within(scratch, path)):
+                    raise SandboxUnavailable("protected mount alias overlaps the sandbox paths")
                 if masks[path]:
                     argv += ["--tmpfs", path]
                     hidden_dirs.append(path)
                 else:
                     # An empty device replaces the file; no protected bytes are exposed.
                     argv += ["--ro-bind", "/dev/null", path]
-            argv += ["--bind", snap, snap, "--chdir", snap, "--", *command]
+            if scratch is not None:
+                argv += ["--ro-bind", snap, snap, "--bind", scratch, scratch, "--chdir", snap, "--", *command]
+            else:
+                argv += ["--bind", snap, snap, "--chdir", snap, "--", *command]
             return argv
     return None
 
@@ -498,6 +515,7 @@ def compute_env_fingerprint(
     command: list[str],
     pinned_file_sha256: dict[str, str] | None = None,
     isolation: str = "required",
+    post_verify_command: list[str] | None = None,
 ) -> tuple[str, str]:
     """Return `(command_sha256, env_fingerprint)` using unambiguous length-prefixed encoding.
 
@@ -509,6 +527,9 @@ def compute_env_fingerprint(
         for k, v in sorted(pinned_file_sha256.items()):
             parts.append(f"pin:{len(k)}:{k}={v}")
     parts.append(f"isolation:{len(isolation)}:{isolation}")
+    if post_verify_command:
+        for arg in post_verify_command:
+            parts.append(f"post:{len(arg)}:{arg}")
     cmd_canon = "|".join(parts).encode("utf-8")
     command_sha256 = hashlib.sha256(cmd_canon).hexdigest()
     env_meta = f"py={sys.version_info.major}.{sys.version_info.minor}|platform={sys.platform}".encode(
@@ -542,6 +563,72 @@ def _probe_wrapped(sandbox_prefix: list[str], executable: str, cwd: str, env: di
         )
 
 
+_PYTHON_COMPLETION_RUNNER = """import os, runpy, sys
+token_path = sys.argv[1]
+token_val = sys.argv[2]
+target = sys.argv[3:]
+exit_code = 0
+try:
+    if target[0] == "-m":
+        sys.argv = [target[1], *target[2:]]
+        runpy.run_module(target[1], run_name="__main__", alter_sys=True)
+    else:
+        sys.argv = target
+        script_dir = os.path.dirname(os.path.abspath(target[0]))
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        runpy.run_path(target[0], run_name="__main__")
+except SystemExit as exc:
+    code = exc.code
+    if code is None:
+        exit_code = 0
+    elif isinstance(code, int):
+        exit_code = code
+    else:
+        if code:
+            print(code, file=sys.stderr)
+        exit_code = 1
+if exit_code == 0:
+    with open(token_path, "w", encoding="utf-8") as handle:
+        handle.write(token_val)
+sys.exit(exit_code)
+"""
+
+
+def _should_wrap_python_completion(command: list[str]) -> bool:
+    if len(command) < 2:
+        return False
+    base = os.path.basename(command[0]).lower()
+    if not base.startswith("python"):
+        return False
+    if command[1] == "-m":
+        return len(command) >= 3 and not command[2].startswith("-")
+    return not command[1].startswith("-")
+
+
+def _set_readonly_tree(root: str) -> None:
+    for cur, _dirs, files in os.walk(root):
+        for fname in files:
+            fpath = os.path.join(cur, fname)
+            mode = os.lstat(fpath).st_mode
+            os.chmod(fpath, 0o555 if (mode & 0o100) else 0o444)
+    for cur, _dirs, _files in os.walk(root, topdown=False):
+        os.chmod(cur, 0o555)
+
+
+def _restore_writable_tree(root: str) -> None:
+    for cur, _dirs, files in os.walk(root, topdown=True):
+        try:
+            os.chmod(cur, 0o700)
+        except OSError:
+            pass
+        for fname in files:
+            try:
+                os.chmod(os.path.join(cur, fname), 0o600)
+            except OSError:
+                pass
+
+
 def run_verification_in_snapshot(
     repo_path: str,
     tree_oid: str,
@@ -551,15 +638,16 @@ def run_verification_in_snapshot(
     timeout: float = 15.0,
     sandbox: str = "required",
     protected_paths: Sequence[str] = (),
+    post_verify_command: list[str] | None = None,
 ) -> tuple[int, float, str, str, str]:
     """Run `command` inside a manifest-verified isolated temporary snapshot of `tree_oid`.
 
     With `sandbox="required"` (the default) the command runs under the host OS sandbox
-    (`sandbox-exec` on macOS, `bwrap` on Linux) with no network and no filesystem writes outside
-    the snapshot. If no working sandbox exists, or this run's sandbox cannot start the command,
-    `SandboxUnavailable` is raised (fail closed) and no receipt is issued.
-    `sandbox="off"` runs the untrusted tree with the SE's own privileges and is only safe when the
-    caller provides equivalent isolation itself.
+    (`sandbox-exec` on macOS, `bwrap` on Linux) with no network, a read-only snapshot, and
+    writes confined to an ephemeral scratch directory. If no working sandbox exists, or this
+    run's sandbox cannot start the command, `SandboxUnavailable` is raised (fail closed) and
+    no receipt is issued. `sandbox="off"` runs the untrusted tree with the SE's own privileges
+    and is only safe when the caller provides equivalent isolation itself.
 
     Returns `(exit_code, duration_ms, output_sha256, command_sha256, env_fingerprint)`.
     """
@@ -573,8 +661,13 @@ def run_verification_in_snapshot(
             "untrusted verification code with Security Extension privileges"
         )
 
-    command_sha256, env_fingerprint = compute_env_fingerprint(command, pinned_file_sha256, sandbox)
-    with tempfile.TemporaryDirectory(prefix="nlip-se-verify-") as snap_dir:
+    command_sha256, env_fingerprint = compute_env_fingerprint(
+        command, pinned_file_sha256, sandbox, post_verify_command
+    )
+    with (
+        tempfile.TemporaryDirectory(prefix="nlip-se-verify-") as snap_dir,
+        tempfile.TemporaryDirectory(prefix="nlip-se-scratch-") as scratch_dir,
+    ):
         export_isolated_snapshot(
             repo_path,
             tree_oid,
@@ -583,55 +676,100 @@ def run_verification_in_snapshot(
             timeout=min(5.0, timeout),
         )
         snap_real = os.path.realpath(snap_dir)
+        scratch_real = os.path.realpath(scratch_dir)
         clean_env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "HOME": snap_real,
-            "TMPDIR": snap_real,
+            "HOME": scratch_real,
+            "TMPDIR": scratch_real,
             "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPYCACHEPREFIX": os.path.join(scratch_real, "pycache"),
+            "PYTEST_ADDOPTS": "-o cache_dir=" + os.path.join(scratch_real, "pytest_cache"),
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_OPTIONAL_LOCKS": "0",
             "LC_ALL": "C",
         }
-        argv = command
-        if sandbox == "required":
-            wrapped = _sandbox_argv(command, snap_dir, protected_paths)
-            if wrapped is None:
-                raise SandboxUnavailable("OS sandbox backend disappeared after probe")
-            _probe_wrapped(wrapped[: len(wrapped) - len(command)], command[0], snap_real, clean_env)
-            argv = wrapped
-        t0 = time.perf_counter()
+        exec_command = list(command)
+        sentinel_path: str | None = None
+        expected_token: str | None = None
+        if sandbox == "required" and _should_wrap_python_completion(command):
+            runner_dir = os.path.join(scratch_real, ".nlip-runner")
+            os.makedirs(runner_dir, mode=0o755, exist_ok=True)
+            runner_path = os.path.join(runner_dir, "run.py")
+            with open(runner_path, "w", encoding="utf-8") as rf:
+                rf.write(_PYTHON_COMPLETION_RUNNER)
+            os.chmod(runner_path, 0o444)
+            os.chmod(runner_dir, 0o555)
+            sentinel_path = os.path.join(scratch_real, ".nlip-sentinel")
+            expected_token = secrets.token_hex(32)
+            exec_command = [command[0], runner_path, sentinel_path, expected_token, *command[1:]]
+
         try:
-            proc = subprocess.Popen(
-                argv,
-                cwd=snap_real,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                env=clean_env,
-                shell=False,
-                start_new_session=True,
-            )
-        except OSError as exc:
-            raise ArtifactError(f"could not start verification command: {exc}") from exc
-        try:
-            out_bytes, _ = proc.communicate(timeout=timeout)
-            exit_code = int(proc.returncode)
-            output_bytes = out_bytes or b""
-        except subprocess.TimeoutExpired:
+            _set_readonly_tree(snap_real)
+            argv = exec_command
+            if sandbox == "required":
+                try:
+                    wrapped = _sandbox_argv(
+                        exec_command,
+                        snap_dir,
+                        protected_paths,
+                        scratch_dir=scratch_dir,
+                    )
+                except TypeError:
+                    wrapped = _sandbox_argv(exec_command, snap_dir, protected_paths)
+                if wrapped is None:
+                    raise SandboxUnavailable("OS sandbox backend disappeared after probe")
+                _probe_wrapped(
+                    wrapped[: len(wrapped) - len(exec_command)],
+                    exec_command[0],
+                    snap_real,
+                    clean_env,
+                )
+                argv = wrapped
+            t0 = time.perf_counter()
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                proc.kill()
-            proc.wait(timeout=2.0)
-            exit_code = 124
-            output_bytes = b"verification timed out"
+                proc = subprocess.Popen(
+                    argv,
+                    cwd=snap_real,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    env=clean_env,
+                    shell=False,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                raise ArtifactError(f"could not start verification command: {exc}") from exc
+            try:
+                out_bytes, _ = proc.communicate(timeout=timeout)
+                exit_code = int(proc.returncode)
+                output_bytes = out_bytes or b""
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                proc.wait(timeout=2.0)
+                exit_code = 124
+                output_bytes = b"verification timed out"
+            finally:
+                # Reap anything the command left running in its session (backgrounded children).
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            if exit_code == 0 and sentinel_path is not None and expected_token is not None:
+                try:
+                    actual_token = open(sentinel_path, "r", encoding="utf-8").read()
+                except OSError:
+                    actual_token = ""
+                if not hmac.compare_digest(actual_token, expected_token):
+                    exit_code = 86
+                    output_bytes += b"\n[nlip-se] verification exited 0 without runner completion proof"
+            duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         finally:
-            # Reap anything the command left running in its session (backgrounded children).
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
-        duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            _restore_writable_tree(snap_real)
+            _restore_writable_tree(scratch_real)
 
     output_sha256 = hashlib.sha256(output_bytes).hexdigest()
     return exit_code, duration_ms, output_sha256, command_sha256, env_fingerprint
