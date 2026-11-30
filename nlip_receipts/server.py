@@ -192,6 +192,14 @@ def build_extension_from_config(config_path: Path | str) -> Type3ReceiptExtensio
 
     configured_policy_keys: set[tuple[str, str, str]] = set()
     for pol in cfg.get("policies") or []:
+        raw_post = pol.get("post_verify_command")
+        if raw_post is not None:
+            if (
+                not isinstance(raw_post, list)
+                or not raw_post
+                or not all(isinstance(part, str) and part for part in raw_post)
+            ):
+                raise ValueError("post_verify_command must be a non-empty list of non-empty strings")
         desired = PolicyConfig(
             repo_id=pol["repo_id"],
             destination=pol["destination"],
@@ -203,9 +211,7 @@ def build_extension_from_config(config_path: Path | str) -> Type3ReceiptExtensio
             single_use=bool(pol.get("single_use", True)),
             allow_tree_equivalent_commits=bool(pol.get("allow_tree_equivalent_commits", False)),
             allowed_branches=list(pol.get("allowed_branches") or ["main"]),
-            post_verify_command=(
-                list(pol["post_verify_command"]) if pol.get("post_verify_command") else None
-            ),
+            post_verify_command=list(raw_post) if raw_post else None,
         )
         key = (desired.repo_id, desired.destination, desired.profile_id)
         configured_policy_keys.add(key)

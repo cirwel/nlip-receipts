@@ -578,22 +578,6 @@ class Type3ReceiptExtension:
             destination=proposal.destination,
         )
 
-        unresolved_conditions: Optional[int] = None
-        if (
-            self.review_condition_checker is not None
-            and caller_auth_ok
-            and stored_receipt is not None
-            and hmac_valid
-        ):
-            try:
-                raw_conditions = self.review_condition_checker(proposal.repo_id, artifact.commit_oid)
-                if isinstance(raw_conditions, int) and not isinstance(raw_conditions, bool):
-                    unresolved_conditions = raw_conditions
-                else:
-                    unresolved_conditions = -1
-            except Exception:
-                unresolved_conditions = -1
-
         decision = evaluate_type3_gate(
             proposal=proposal,
             resolved_commit=artifact.commit_oid,
@@ -605,8 +589,36 @@ class Type3ReceiptExtension:
             now=current_time,
             caller_authenticated=caller_auth_ok,
             verify_isolation=self.verify_sandbox,
-            unresolved_review_conditions=unresolved_conditions,
         )
+
+        if decision.action == "allow" and self.review_condition_checker is not None:
+            try:
+                raw_conditions = self.review_condition_checker(proposal.repo_id, artifact.commit_oid)
+                unresolved_conditions = (
+                    raw_conditions
+                    if isinstance(raw_conditions, int) and not isinstance(raw_conditions, bool)
+                    else -1
+                )
+            except Exception:
+                unresolved_conditions = -1
+            if unresolved_conditions != 0:
+                decision = Type3Decision(
+                    action="deny",
+                    reason_code="OPEN_REVIEW_CONDITIONS",
+                    message=(
+                        "[NLIP-SE Type-3] Denied publish: commit has unresolved review conditions "
+                        f"({unresolved_conditions})."
+                    ),
+                    sco_refs=["ECMA-434:7.3.2", "ECMA-434:7.3.4-proposed"],
+                    operation="publish",
+                    repo_id=proposal.repo_id,
+                    caller_id=proposal.caller_id,
+                    destination=proposal.destination,
+                    commit_oid=artifact.commit_oid,
+                    tree_oid=artifact.tree_oid,
+                    receipt_id=stored_receipt.receipt_id if stored_receipt else None,
+                    policy_epoch=policy.policy_epoch if policy else None,
+                )
 
         if decision.action == "allow" and stored_receipt is not None and policy is not None:
             dest_path = self.destinations.get(proposal.destination)

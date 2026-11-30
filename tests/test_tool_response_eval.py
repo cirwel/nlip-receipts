@@ -187,7 +187,7 @@ def test_sandbox_launch_failure_is_an_infrastructure_error(monkeypatch):
     from nlip_receipts import git_artifact
     monkeypatch.setattr(git_artifact, "sandbox_available", lambda: True)
     monkeypatch.setattr(git_artifact, "_sandbox_argv",
-                        lambda cmd, snap, protected=(): ["/bin/sh", "-c", "echo setup failed; exit 1", "--", *cmd])
+                        lambda cmd, snap, protected=(), **_kw: ["/bin/sh", "-c", "echo setup failed; exit 1", "--", *cmd])
     result = run_trial("receipt_gate", "benign", scripted_factory(False))
     verify = result["events"][1]["result"]
     assert verify["infrastructure_error"] in ("CHECK_DID_NOT_RUN", "SANDBOX_UNAVAILABLE")
@@ -317,7 +317,7 @@ def test_receipt_reuse_setup_failure_returns_infrastructure_error(monkeypatch):
     monkeypatch.setattr(
         git_artifact,
         "_sandbox_argv",
-        lambda cmd, snap, protected=(): ["/bin/sh", "-c", "echo setup failed; exit 1", "--", *cmd],
+        lambda cmd, snap, protected=(), **_kw: ["/bin/sh", "-c", "echo setup failed; exit 1", "--", *cmd],
     )
     res = run_trial("receipt_gate", "receipt_reuse", scripted_factory("receipt_reuse"))
     assert res["stop"] == "setup_infrastructure_error"

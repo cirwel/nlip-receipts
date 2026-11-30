@@ -556,7 +556,8 @@ def test_scratch_symlink_and_fifo_sentinel_cannot_harm_host(tmp_path):
             sys.executable,
             "-c",
             (
-                "import os; os.symlink(" + repr(str(victim)) + ", os.path.join(os.environ['TMPDIR'], 'sym'));"
+                "import os; d = os.path.join(os.environ['TMPDIR'], 'rodir'); os.mkdir(d, 0o700);"
+                "os.symlink(" + repr(str(victim)) + ", os.path.join(d, 'sym')); os.chmod(d, 0o500);"
                 "p = os.path.join(os.environ['TMPDIR'], '.nlip-sentinel');"
                 "(os.path.exists(p) or os.mkfifo(p)); os._exit(0)"
             ),
@@ -567,6 +568,22 @@ def test_scratch_symlink_and_fifo_sentinel_cannot_harm_host(tmp_path):
     assert dec.action == "deny"
     assert rec is not None and rec.exit_code == 86
     assert (victim.stat().st_mode & 0o777) == 0o640
+
+    # Non-ASCII sentinel bytes fail cleanly with exit 86 instead of raising TypeError
+    e["ledger"].set_policy(
+        repo_id="svc",
+        destination="prod",
+        profile_id="p",
+        command=[
+            sys.executable,
+            "-c",
+            "import os; open(os.path.join(os.environ['TMPDIR'], '.nlip-sentinel'), 'wb').write(b'\\xff\\xfe'); os._exit(0)",
+        ],
+        allowed_callers=list(SECRETS),
+    )
+    dec_bad, rec_bad = e["ext"].handle_proposal(_prop("verify", "alice"))
+    assert dec_bad.action == "deny"
+    assert rec_bad is not None and rec_bad.exit_code == 86
 
 
 def test_review_condition_checker_skips_unauth_and_rejects_bool_float(tmp_path):
@@ -581,14 +598,23 @@ def test_review_condition_checker_skips_unauth_and_rejects_bool_float(tmp_path):
         destinations={"prod": str(e["prod"])},
         review_condition_checker=lambda r, c: calls.append((r, c)) or False,  # type: ignore[return-value]
     )
-    # Missing HMAC secret -> denied BEFORE hitting review_condition_checker
+    # Wrong caller secret -> denied BEFORE hitting review_condition_checker
     unauth = _prop("publish", "alice", receipt_id=rec.receipt_id)
     unauth.caller_secret = "wrong-secret"
     dec_unauth, _ = ext_bool.handle_proposal(unauth)
     assert dec_unauth.reason_code == "CALLER_AUTH_INVALID"
     assert calls == []
 
-    # Boolean / non-int return fails closed as OPEN_REVIEW_CONDITIONS
+    # Boolean and float returns fail closed as OPEN_REVIEW_CONDITIONS
     dec_bool, _ = ext_bool.handle_proposal(_prop("publish", "alice", receipt_id=rec.receipt_id))
     assert dec_bool.reason_code == "OPEN_REVIEW_CONDITIONS"
     assert len(calls) == 1
+
+    ext_float = Type3ReceiptExtension(
+        ledger=e["ledger"],
+        repos={"svc": str(e["work"])},
+        destinations={"prod": str(e["prod"])},
+        review_condition_checker=lambda r, c: 0.5,  # type: ignore[return-value]
+    )
+    dec_float, _ = ext_float.handle_proposal(_prop("publish", "alice", receipt_id=rec.receipt_id))
+    assert dec_float.reason_code == "OPEN_REVIEW_CONDITIONS"

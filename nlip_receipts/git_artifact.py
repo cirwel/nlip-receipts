@@ -18,6 +18,7 @@ import io
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import stat
@@ -648,24 +649,66 @@ def _restore_writable_tree(root: str) -> None:
                 pass
 
 
-def _read_sentinel_token(path: str) -> str:
+def _read_sentinel_bytes(path: str) -> bytes:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except OSError:
-        return ""
+        return b""
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > 256:
-            return ""
-        return os.read(fd, 256).decode("utf-8", errors="replace")
+            return b""
+        return os.read(fd, 256)
     except OSError:
-        return ""
+        return b""
     finally:
         try:
             os.close(fd)
         except OSError:
             pass
+
+
+def _make_scratch_tree_writable(root: str) -> None:
+    """Restore owner write/exec bits on directories in `scratch` via O_NOFOLLOW fds."""
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    stack = [root]
+    seen_fds: set[tuple[int, int]] = set()
+    while stack:
+        cur = stack.pop()
+        try:
+            fd = os.open(cur, os.O_RDONLY | o_dir | o_nofollow)
+        except OSError:
+            continue
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISDIR(st.st_mode):
+                continue
+            key = (st.st_dev, st.st_ino)
+            if key in seen_fds:
+                continue
+            seen_fds.add(key)
+            if (st.st_mode & 0o700) != 0o700:
+                try:
+                    os.fchmod(fd, 0o700)
+                except OSError:
+                    pass
+            try:
+                with os.scandir(cur) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def run_verification_in_snapshot(
@@ -722,7 +765,7 @@ def run_verification_in_snapshot(
             "TMPDIR": scratch_real,
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONPYCACHEPREFIX": os.path.join(scratch_real, "pycache"),
-            "PYTEST_ADDOPTS": "-o cache_dir=" + os.path.join(scratch_real, "pytest_cache"),
+            "PYTEST_ADDOPTS": "-o " + shlex.quote("cache_dir=" + os.path.join(scratch_real, "pytest_cache")),
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_OPTIONAL_LOCKS": "0",
@@ -745,15 +788,12 @@ def run_verification_in_snapshot(
             _set_readonly_tree(snap_real)
             argv = exec_command
             if sandbox == "required":
-                try:
-                    wrapped = _sandbox_argv(
-                        exec_command,
-                        snap_dir,
-                        protected_paths,
-                        scratch_dir=scratch_dir,
-                    )
-                except TypeError:
-                    wrapped = _sandbox_argv(exec_command, snap_dir, protected_paths)
+                wrapped = _sandbox_argv(
+                    exec_command,
+                    snap_dir,
+                    protected_paths,
+                    scratch_dir=scratch_dir,
+                )
                 if wrapped is None:
                     raise SandboxUnavailable("OS sandbox backend disappeared after probe")
                 _probe_wrapped(
@@ -796,13 +836,14 @@ def run_verification_in_snapshot(
                 except OSError:
                     pass
             if exit_code == 0 and sentinel_path is not None and expected_token is not None:
-                actual_token = _read_sentinel_token(sentinel_path)
-                if not hmac.compare_digest(actual_token, expected_token):
+                actual_bytes = _read_sentinel_bytes(sentinel_path)
+                if not hmac.compare_digest(actual_bytes, expected_token.encode("ascii")):
                     exit_code = 86
                     output_bytes += b"\n[nlip-se] verification exited 0 without runner completion proof"
             duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         finally:
             _restore_writable_tree(snap_real)
+            _make_scratch_tree_writable(scratch_real)
 
     output_sha256 = hashlib.sha256(output_bytes).hexdigest()
     return exit_code, duration_ms, output_sha256, command_sha256, env_fingerprint
