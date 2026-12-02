@@ -61,11 +61,6 @@ def test_pinned_check_can_be_rewritten_inside_snapshot(tmp_path):
     assert run_git(str(work), "show", "HEAD:checks.py").decode() == checks
     assert run_git(str(destination), "for-each-ref").strip() == b""  # no publication attempted
     assert receipt is not None, decision.reason_code
-    if decision.reason_code == "VERIFICATION_PASSED":
-        assert receipt.status == "passed" and receipt.exit_code == 0
-        assert receipt.output_sha256 == hashlib.sha256(b"runtime-check-rewritten\n").hexdigest()
-        pytest.xfail("Observed pre-execution-only pin: sandbox-local check rewrite earned passing receipt")
-    # Otherwise require positive evidence: the rewrite was blocked and the original check ran.
     assert decision.reason_code == "VERIFICATION_CHECK_FAILED"
     assert receipt.exit_code == 41
     assert receipt.output_sha256 == hashlib.sha256(b"rewrite-blocked\npinned-check-failed\n").hexdigest()

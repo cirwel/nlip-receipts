@@ -284,7 +284,7 @@ def test_sandbox_setup_failure_does_not_supersede_a_pass(tmp_path, monkeypatch):
     # A wrapper that starts but cannot set up the sandbox exits non-zero before the command runs.
     monkeypatch.setattr(git_artifact, "sandbox_available", lambda: True)
     monkeypatch.setattr(git_artifact, "_sandbox_argv",
-                        lambda cmd, snap, protected=(): ["/bin/sh", "-c", "exit 1", "--", *cmd])
+                        lambda cmd, snap, protected=(), **_kw: ["/bin/sh", "-c", "exit 1", "--", *cmd])
     dec, rec = ext.handle_proposal(_prop("verify", "alice"))
     assert (dec.reason_code, rec) == ("SANDBOX_UNAVAILABLE", None)
     latest = ledger.latest_receipt_for_tree("svc", passed.tree_oid, "p", "prod")
