@@ -23,6 +23,7 @@ from .git_artifact import (
     SANDBOX_MODES,
     ArtifactError,
     SandboxUnavailable,
+    classify_verification_outcome,
     compute_env_fingerprint,
     is_valid_branch_name,
     push_immutable_commit,
@@ -31,6 +32,7 @@ from .git_artifact import (
 )
 from .ledger import ReceiptLedger
 from .schemas import (
+    DecisionReason,
     PolicyConfig,
     ToolCallProposal,
     Type3Decision,
@@ -179,7 +181,12 @@ def evaluate_type3_gate(
 
     # 6. Verify repository, destination, profile, and command digest binding (blocks destination substitution)
     expected_cmd_sha, _ = compute_env_fingerprint(
-        policy.command, policy.pinned_file_sha256, verify_isolation, policy.post_verify_command
+        policy.command,
+        policy.pinned_file_sha256,
+        verify_isolation,
+        policy.post_verify_command,
+        expected_failure_exit_codes=policy.expected_failure_exit_codes,
+        expected_failure_output_substr=policy.expected_failure_output_substr,
     )
     if (
         receipt.repo_id != proposal.repo_id
@@ -296,16 +303,17 @@ def evaluate_type3_gate(
             **base_kwargs,
         )
 
-    # 10. Enforce superseding-failure invariant: a newer failed run on the same tree invalidates older passes
+    # 10. Enforce superseding-failure invariant: a newer failed run on the same tree invalidates
+    # older passes, whereas an inconclusive (environmental/timeout/signal) run does not.
     if (
         latest_tree_receipt is not None
         and latest_tree_receipt.receipt_id != receipt.receipt_id
         and latest_tree_receipt.issued_at >= receipt.issued_at
-        and latest_tree_receipt.status != "passed"
+        and latest_tree_receipt.status in ("failed", "error")
     ):
         return Type3Decision(
             action="deny",
-            reason_code="SUPERSEDED_BY_FAILURE",
+            reason_code=DecisionReason.SUPERSEDED_BY_FAILURE.value,
             message=(
                 f"[NLIP-SE Type-3] Denied publish: passing receipt '{receipt.receipt_id}' was superseded "
                 f"by a subsequent failed run ('{latest_tree_receipt.receipt_id}') on the same tree."
@@ -336,6 +344,7 @@ class Type3ReceiptExtension:
         destinations: dict[str, str],
         *,
         verify_sandbox: str = "required",
+        verify_timeout: float = 15.0,
         review_condition_checker: Optional[Callable[[str, str], int]] = None,
     ):
         """
@@ -345,13 +354,17 @@ class Type3ReceiptExtension:
             destinations: Mapping of logical `destination` -> server-controlled bare Git repo path.
             verify_sandbox: `"required"` (default) runs `verify` commands under the host OS sandbox
                 and fails closed if none is usable; `"off"` runs untrusted code with SE privileges.
+            verify_timeout: Per-command timeout in seconds for `verify` (default 15.0s).
             review_condition_checker: Optional SE-side callback `(repo_id, commit_oid) -> int`
                 returning the count of open governance review conditions (fail-closed if non-zero
                 or if the callback raises).
         """
         if verify_sandbox not in SANDBOX_MODES:
             raise ValueError(f"verify_sandbox must be one of {SANDBOX_MODES}, got {verify_sandbox!r}")
+        if verify_timeout <= 0:
+            raise ValueError(f"verify_timeout must be positive, got {verify_timeout!r}")
         self.verify_sandbox = verify_sandbox
+        self.verify_timeout = float(verify_timeout)
         self.ledger = ledger
         self.repos = {k: os.path.realpath(v) for k, v in repos.items()}
         self.destinations = {k: os.path.realpath(v) for k, v in destinations.items()}
@@ -472,24 +485,34 @@ class Type3ReceiptExtension:
                 )
                 return decision, None
 
+            primary_out: list[bytes] = []
+            post_out: list[bytes] = []
+            ran_post = False
             try:
                 exit_code, run_ms, out_sha, cmd_sha, env_fp = run_verification_in_snapshot(
                     repo_path,
                     artifact.tree_oid,
                     policy.command,
                     pinned_file_sha256=policy.pinned_file_sha256,
+                    timeout=self.verify_timeout,
                     sandbox=self.verify_sandbox,
                     protected_paths=self._protected_paths(),
                     post_verify_command=policy.post_verify_command,
+                    expected_failure_exit_codes=policy.expected_failure_exit_codes,
+                    expected_failure_output_substr=policy.expected_failure_output_substr,
+                    output_sink=primary_out,
                 )
                 if exit_code == 0 and policy.post_verify_command:
+                    ran_post = True
                     post_exit, post_ms, post_out_sha, _, _ = run_verification_in_snapshot(
                         repo_path,
                         artifact.tree_oid,
                         policy.post_verify_command,
                         pinned_file_sha256=policy.pinned_file_sha256,
+                        timeout=self.verify_timeout,
                         sandbox=self.verify_sandbox,
                         protected_paths=self._protected_paths(),
+                        output_sink=post_out,
                     )
                     run_ms = round(run_ms + post_ms, 3)
                     out_sha = hashlib.sha256(f"{out_sha}:{post_out_sha}".encode("utf-8")).hexdigest()
@@ -499,9 +522,9 @@ class Type3ReceiptExtension:
                 decision = Type3Decision(
                     action="deny",
                     reason_code=(
-                        "SANDBOX_UNAVAILABLE"
+                        DecisionReason.SANDBOX_UNAVAILABLE.value
                         if isinstance(exc, SandboxUnavailable)
-                        else "SNAPSHOT_INTEGRITY_FAILED"
+                        else DecisionReason.SNAPSHOT_INTEGRITY_FAILED.value
                     ),
                     message=f"[NLIP-SE Type-3] Denied verify: snapshot integrity or pinned-test check failed: {exc}",
                     sco_refs=["ECMA-434:7.3.2", "ECMA-434:7.3.4-proposed"],
@@ -515,7 +538,15 @@ class Type3ReceiptExtension:
                     latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
                 )
                 return decision, None
-            status = "passed" if exit_code == 0 else "failed"
+            if ran_post and exit_code != 0:
+                status = classify_verification_outcome(exit_code, post_out[0] if post_out else b"")
+            else:
+                status = classify_verification_outcome(
+                    exit_code,
+                    primary_out[0] if primary_out else b"",
+                    expected_failure_exit_codes=policy.expected_failure_exit_codes,
+                    expected_failure_output_substr=policy.expected_failure_output_substr,
+                )
             receipt = self.ledger.issue_receipt(
                 caller_id=proposal.caller_id,
                 repo_id=proposal.repo_id,
@@ -534,7 +565,12 @@ class Type3ReceiptExtension:
                 issued_at=current_time,
             )
             action = "allow" if status == "passed" else "deny"
-            reason = "VERIFICATION_PASSED" if status == "passed" else "VERIFICATION_CHECK_FAILED"
+            if status == "passed":
+                reason = DecisionReason.VERIFICATION_PASSED.value
+            elif status == "inconclusive":
+                reason = DecisionReason.VERIFICATION_INCONCLUSIVE.value
+            else:
+                reason = DecisionReason.VERIFICATION_CHECK_FAILED.value
             decision = Type3Decision(
                 action=action,
                 reason_code=reason,

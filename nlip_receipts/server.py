@@ -212,6 +212,12 @@ def build_extension_from_config(config_path: Path | str) -> Type3ReceiptExtensio
             allow_tree_equivalent_commits=bool(pol.get("allow_tree_equivalent_commits", False)),
             allowed_branches=list(pol.get("allowed_branches") or ["main"]),
             post_verify_command=list(raw_post) if raw_post else None,
+            expected_failure_exit_codes=(
+                list(pol["expected_failure_exit_codes"])
+                if pol.get("expected_failure_exit_codes") is not None
+                else None
+            ),
+            expected_failure_output_substr=pol.get("expected_failure_output_substr"),
         )
         key = (desired.repo_id, desired.destination, desired.profile_id)
         configured_policy_keys.add(key)
@@ -229,6 +235,8 @@ def build_extension_from_config(config_path: Path | str) -> Type3ReceiptExtensio
                 allow_tree_equivalent_commits=desired.allow_tree_equivalent_commits,
                 allowed_branches=desired.allowed_branches,
                 post_verify_command=desired.post_verify_command,
+                expected_failure_exit_codes=desired.expected_failure_exit_codes,
+                expected_failure_output_substr=desired.expected_failure_output_substr,
             )
 
     for active_key in ledger.list_active_policy_keys():

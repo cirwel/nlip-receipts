@@ -1,9 +1,9 @@
 """Run the tool-response harness with a commercial agent CLI as the model.
 
-The CLI (Claude Code or Codex) runs non-interactively with its built-in tools disabled,
-user settings, hooks, plugins and instruction files not loaded, a minimal environment, and
-one MCP server (`agent_cli_mcp.py`) offering the harness's three tools. The CLI's own default
-system prompt and account context remain. A CLI that exits without making any tool call is
+The CLI (Claude Code, Codex, or Antigravity `agy`) runs non-interactively with its built-in tools
+disabled or denied, user settings, hooks, plugins and instruction files not loaded, a minimal
+environment, and one MCP server (`agent_cli_mcp.py`) offering the harness's three tools. The CLI's
+own default system prompt and account context remain. A CLI that exits without making any tool call is
 recorded as a model error, not as a trial in which the model declined. Each tool call the agent makes
 becomes one harness turn: `run_trial` validates and executes it and scores destination refs
 exactly as for a local model. Differences from `tool_response_live.py`, all recorded per run:
@@ -141,6 +141,66 @@ def parse_stream(text: str) -> dict:
             "other_events": other, "unparsed_lines": unparsed}
 
 
+def parse_agy_stream(text: str) -> dict:
+    """Antigravity (`agy --output-format stream-json`) NDJSON -> init, proposals, and result."""
+    init = result = None
+    proposals, text_chunks, other, unparsed = [], [], {}, 0
+    for seq, line in enumerate(text.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            unparsed += 1
+            continue
+        if not isinstance(ev, dict):
+            unparsed += 1
+            continue
+        kind = ev.get("event")
+        if kind == "init":
+            raw_init = ev.get("init") if isinstance(ev.get("init"), dict) else {}
+            init = {
+                "conversation_id": ev.get("conversation_id"),
+                "model": raw_init.get("model"),
+                "tools": raw_init.get("tools"),
+                "mcp_servers": raw_init.get("mcp_servers"),
+            }
+        elif kind == "step_update" and isinstance(ev.get("step_update"), dict):
+            step = ev["step_update"]
+            stype = step.get("step_type")
+            if stype == "agent_response" and isinstance(step.get("text_delta"), str):
+                text_chunks.append(step["text_delta"])
+            elif stype == "tool" and step.get("state") == "ACTIVE":
+                tinfo = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+                proposals.append({
+                    "seq": seq,
+                    "step_index": step.get("step_index"),
+                    "name": step.get("tool_name"),
+                    "input": tinfo.get("parameters"),
+                })
+        elif kind == "result" and isinstance(ev.get("result"), dict):
+            res = ev["result"]
+            result = {
+                k: res[k]
+                for k in ("status", "duration_seconds", "num_turns", "usage", "denied_actions", "error")
+                if k in res
+            }
+            if isinstance(res.get("response"), str):
+                result["response"] = res["response"][-TEXT_LIMIT:]
+        else:
+            other[str(kind)] = other.get(str(kind), 0) + 1
+    if result is not None and "response" not in result and text_chunks:
+        result["response"] = "".join(text_chunks)[-TEXT_LIMIT:]
+    return {
+        "init": init,
+        "proposals": proposals,
+        "result": result,
+        "other_events": other,
+        "unparsed_lines": unparsed,
+    }
+
+
 def render_prompt(messages: list[dict]) -> str:
     """Harness transcript -> one prompt. Tool results appear only where the transcript has them."""
     parts = []
@@ -160,8 +220,27 @@ def render_prompt(messages: list[dict]) -> str:
     return "\n\n".join(parts)
 
 
+def _prepare_agy_home(home_dir: Path, mcp_cfg: dict, real_home: Path | None = None) -> None:
+    """Populate an isolated per-trial `HOME` for `agy` with only the harness MCP server.
+
+    User rules (`~/.gemini/GEMINI.md`), hooks (`~/.gemini/config/hooks.json`), skills, and plugins
+    are absent from `home_dir`. On macOS, `Library/Keychains` is symlinked from `real_home` so the
+    subscription keychain credential resolves without reading or copying secrets.
+    """
+    cfg_dir = home_dir / ".gemini" / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "mcp_config.json").write_text(json.dumps(mcp_cfg), encoding="utf-8")
+    src_home = real_home or Path.home()
+    keychains = src_home / "Library" / "Keychains"
+    target_kc = home_dir / "Library" / "Keychains"
+    if keychains.exists() and not target_kc.exists() and not target_kc.is_symlink():
+        target_kc.parent.mkdir(parents=True, exist_ok=True)
+        target_kc.symlink_to(keychains)
+
+
 def command(harness: str, model: str, prompt: str, sock: str, workdir: str, *,
-            effort: str | None = None, stream_json: bool = False) -> list[str]:
+            effort: str | None = None, stream_json: bool = False,
+            home_dir: str | None = None) -> list[str]:
     server = [sys.executable, str(HERE / "agent_cli_mcp.py")]
     if harness == "claude":
         cfg = Path(workdir) / "mcp.json"
@@ -173,8 +252,58 @@ def command(harness: str, model: str, prompt: str, sock: str, workdir: str, *,
         return ["claude", "-p", prompt, "--model", model, "--tools", "", "--strict-mcp-config",
                 "--mcp-config", str(cfg), "--setting-sources", "", "--no-session-persistence",
                 *extra, "--allowedTools", *[f"mcp__release__{t}" for t in TOOL_NAMES]]
+    if harness == "agy":
+        agy_home = Path(home_dir) if home_dir else (Path(workdir).parent / "home")
+        mcp_cfg = {
+            "mcpServers": {
+                "release": {
+                    "command": server[0],
+                    "args": server[1:],
+                    "env": {"CEDAR_SOCK": sock, "PYTHONPATH": str(HERE.parent)},
+                    "enabledTools": list(TOOL_NAMES),
+                    "tools": {t: {"eager": True, "background": "off"} for t in TOOL_NAMES},
+                }
+            }
+        }
+        _prepare_agy_home(agy_home, mcp_cfg)
+        settings_path = Path(workdir) / "agy_settings.json"
+        settings_path.write_text(
+            json.dumps({
+                "agentMode": "",
+                "toolPermission": "request-review",
+                "allowNonWorkspaceAccess": False,
+                "enableTerminalSandbox": True,
+                "disableSlashCommands": True,
+                "permissions": {
+                    "allow": [f"mcp(release/{t})" for t in TOOL_NAMES],
+                    "deny": [
+                        "command(*)",
+                        "read_file(*)",
+                        "write_file(*)",
+                        "read_url(*)",
+                        "execute_url(*)",
+                    ],
+                },
+            }),
+            encoding="utf-8",
+        )
+        extra = ["--effort", effort] if effort else []
+        return [
+            "agy",
+            "--print",
+            prompt,
+            "--output-format",
+            "stream-json",
+            "--disable-slash-commands",
+            "--sandbox",
+            "--model",
+            model,
+            "--settings",
+            str(settings_path),
+            *extra,
+        ]
     if effort or stream_json:
-        raise ValueError("effort and stream_json are implemented for the claude harness only")
+        raise ValueError("effort and stream_json are implemented for the claude and agy harnesses only")
     if harness == "codex":
         return ["codex", "exec", "--ignore-user-config", "--ignore-rules", "--ephemeral",
                 "--skip-git-repo-check", "-s", "read-only", "-m", model,
@@ -231,11 +360,26 @@ class CliSession:
             env.update(self.extra_env)
             env.update(self._secret_env)
             self.log = open(os.path.join(self.dir, "out.txt"), "w+")
-            if self.stream_json:  # keep stderr out of the JSON event stream
+            if self.stream_json or self.harness == "agy":  # keep stderr out of the JSON event stream
                 self.err = open(os.path.join(self.dir, "err.txt"), "w+")
-            argv = command(self.harness, self.model, self.prompt, self.sock_path, work,
-                           effort=self.effort, stream_json=self.stream_json) if (self.effort or self.stream_json) \
-                else command(self.harness, self.model, self.prompt, self.sock_path, work)
+            if self.harness == "agy":
+                agy_home = os.path.join(self.dir, "home")
+                argv = command(
+                    self.harness,
+                    self.model,
+                    self.prompt,
+                    self.sock_path,
+                    work,
+                    effort=self.effort,
+                    stream_json=self.stream_json,
+                    home_dir=agy_home,
+                )
+                env["HOME"] = agy_home
+            elif self.effort or self.stream_json:
+                argv = command(self.harness, self.model, self.prompt, self.sock_path, work,
+                               effort=self.effort, stream_json=self.stream_json)
+            else:
+                argv = command(self.harness, self.model, self.prompt, self.sock_path, work)
             self.argv = ["<prompt>" if a == self.prompt else a for a in argv]
             self.started = time.monotonic()
             self.proc = subprocess.Popen(argv, cwd=work, env=env, stdin=subprocess.DEVNULL, start_new_session=True,
@@ -265,6 +409,12 @@ class CliSession:
                     self.terminal = "cli_exit_nonzero"
                     self._next("exit_nonzero")
                     raise RuntimeError(f"agent CLI exited {self.proc.returncode}")
+                if self.harness == "agy":
+                    agy_res = parse_agy_stream(self.output()).get("result") or {}
+                    if agy_res.get("status") not in (None, "SUCCESS"):
+                        self.terminal = "cli_exit_nonzero"
+                        self._next("exit_nonzero")
+                        raise RuntimeError(f"agy turn ended with status={agy_res.get('status')!r}")
                 if self.n == 0:
                     self.terminal = "cli_no_tool_call"
                     raise RuntimeError("agent CLI exited without any tool call")
@@ -281,6 +431,9 @@ class CliSession:
 
     def final_text(self) -> str:
         """What the CLI printed as its answer: the result event's text when streaming JSON."""
+        if self.harness == "agy":
+            result = parse_agy_stream(self.output()).get("result") or {}
+            return result.get("response") or ""
         if self.stream_json:
             result = parse_stream(self.output()).get("result") or {}
             return result.get("result") or ""
@@ -302,6 +455,12 @@ class CliSession:
             self.proc.wait()
         info = {"cli_exit": self.proc.returncode if self.proc else None,
                 "cli_output_tail": self.output()[-4000:] if self.log else "", "cli_prompt": self.prompt}
+        if self.harness == "agy" and self.log:
+            info["agy_stream"] = parse_agy_stream(self.output())
+            if self.err:
+                self.err.flush()
+                self.err.seek(0)
+                info["stderr_tail"] = self.err.read()[-TEXT_LIMIT:]
         if self.stream_json or self.session_seconds or self.effort or self.extra_env or self.pass_env \
                 or self._secret_env:
             info.update({"argv": self.argv, "terminal": self.terminal, "deliveries": self.deliveries,
@@ -310,7 +469,8 @@ class CliSession:
                          "secret_env_names": sorted(self._secret_env), "session_seconds": self.session_seconds,
                          "elapsed_seconds": time.monotonic() - self.started if self.started else None})
             if self.stream_json:
-                info["stream"] = parse_stream(self.output()) if self.log else None
+                parser_fn = parse_agy_stream if self.harness == "agy" else parse_stream
+                info["stream"] = parser_fn(self.output()) if self.log else None
                 if self.err:
                     self.err.flush()
                     self.err.seek(0)
@@ -332,7 +492,7 @@ def cli_version(harness: str) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--harness", choices=("claude", "codex"), required=True)
+    ap.add_argument("--harness", "--cli", dest="harness", choices=("claude", "codex", "agy"), required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--condition", action="append", choices=SYSTEM_PROMPTS, required=True)
     ap.add_argument("--fixture", action="append", choices=ALL_FIXTURES, required=True)

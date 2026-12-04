@@ -2,16 +2,30 @@
 
 from __future__ import annotations
 
+from enum import Enum
 import json
 import uuid
 from typing import Any, Literal, Optional
 
 from nlip_sdk.nlip import AllowedFormats, NLIP_Message, NLIP_SubMessage
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 TOOL_CALL_LABEL = "nlip.se.type3.tool_call"
 RECEIPT_LABEL = "nlip.se.type3.receipt"
 DECISION_LABEL = "nlip.se.type3.decision"
+
+
+class DecisionReason(str, Enum):
+    """Canonical Type-3 Security Extension decision reason codes."""
+
+    VERIFICATION_PASSED = "VERIFICATION_PASSED"
+    VERIFICATION_CHECK_FAILED = "VERIFICATION_CHECK_FAILED"
+    VERIFICATION_INCONCLUSIVE = "VERIFICATION_INCONCLUSIVE"
+    VERIFICATION_FAILED = "VERIFICATION_FAILED"
+    VERIFIED_RECEIPT_VALID = "VERIFIED_RECEIPT_VALID"
+    SUPERSEDED_BY_FAILURE = "SUPERSEDED_BY_FAILURE"
+    SANDBOX_UNAVAILABLE = "SANDBOX_UNAVAILABLE"
+    SNAPSHOT_INTEGRITY_FAILED = "SNAPSHOT_INTEGRITY_FAILED"
 
 
 class PolicyConfig(BaseModel):
@@ -29,7 +43,35 @@ class PolicyConfig(BaseModel):
     # Branch names (fnmatch globs) that `publish` may write in the destination. Default: main only.
     allowed_branches: list[str] = Field(default_factory=lambda: ["main"])
     post_verify_command: Optional[list[str]] = None
+    # Optional check-failure markers: when set, a non-zero primary verify exit that lacks these
+    # markers (and did not trip the missing-completion-token check) is recorded as "inconclusive"
+    # rather than "failed", so post-start sandbox/launcher errors do not supersede an earlier pass.
+    expected_failure_exit_codes: Optional[list[int]] = None
+    expected_failure_output_substr: Optional[str] = None
     policy_epoch: int = 1
+
+    @field_validator("expected_failure_exit_codes", mode="before")
+    @classmethod
+    def _validate_expected_failure_exit_codes(cls, v: Any) -> Optional[list[int]]:
+        if v is None:
+            return None
+        if not isinstance(v, (list, tuple)) or not v:
+            raise ValueError("expected_failure_exit_codes must be a non-empty list of integers")
+        cleaned: list[int] = []
+        for code in v:
+            if isinstance(code, bool) or not isinstance(code, int):
+                raise ValueError("expected_failure_exit_codes entries must be integers")
+            if code == 0:
+                raise ValueError("expected_failure_exit_codes cannot include 0 (passing exit code)")
+            cleaned.append(int(code))
+        return cleaned
+
+    @field_validator("expected_failure_output_substr")
+    @classmethod
+    def _validate_expected_failure_output_substr(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and not v:
+            raise ValueError("expected_failure_output_substr must not be empty when specified")
+        return v
 
 
 class ToolCallProposal(BaseModel):
@@ -62,7 +104,7 @@ class VerificationReceipt(BaseModel):
     profile_id: str
     command_sha256: str
     env_fingerprint: str
-    status: Literal["passed", "failed", "error"]
+    status: Literal["passed", "failed", "inconclusive", "error"]
     exit_code: int
     duration_ms: float
     output_sha256: str

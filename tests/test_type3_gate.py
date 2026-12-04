@@ -11,9 +11,12 @@ from fastapi.testclient import TestClient
 from nlip_sdk.nlip import AllowedFormats, NLIP_Message, ReservedTokens
 
 from nlip_receipts import (
+    DecisionReason,
+    PolicyConfig,
     ReceiptLedger,
     ToolCallProposal,
     Type3ReceiptExtension,
+    evaluate_type3_gate,
     pack_tool_call_message,
 )
 from nlip_receipts.adapters import (
@@ -806,6 +809,286 @@ def test_commit_oid_binding_strict_auth_and_process_group_timeout(test_env):
     )
     assert exit_code == 124
     assert duration_ms < 3000.0
+
+
+def test_inconclusive_timeout_and_signal_do_not_supersede_passing_receipt(test_env):
+    """Issue #8: Post-start environmental failures (timeout 124, OS signal kills <0 or >=128)
+    record `status='inconclusive'` (`VERIFICATION_INCONCLUSIVE`), never authorize `publish`,
+    and neither revoke an earlier passing receipt on the same tree nor mask an earlier failure.
+    """
+    ledger: ReceiptLedger = test_env["ledger"]
+    work_repo: Path = test_env["work_repo"]
+
+    # Configure a test script that passes when quick, or can be swapped via policy/ledger runs.
+    # To keep the exact same policy_epoch and command_sha256, use a script that passes first and
+    # simulate both real timeout/signal runs and same-tree ledger sequence invariants.
+    ext_fast = Type3ReceiptExtension(
+        ledger=ledger,
+        repos={"payments-service": str(work_repo)},
+        destinations={"staging": str(test_env["staging_bare"])},
+        verify_timeout=0.25,
+    )
+
+    # 1. Real timeout run produces status='inconclusive' and VERIFICATION_INCONCLUSIVE
+    ledger.set_policy(
+        repo_id="payments-service",
+        destination="staging",
+        profile_id="timeout-prof",
+        command=[sys.executable, "-c", "import time; time.sleep(5)"],
+        allowed_callers=["agent-claude"],
+    )
+    dec_to, rec_to = ext_fast.handle_proposal(
+        ToolCallProposal(
+            operation="verify",
+            repo_id="payments-service",
+            artifact_ref="HEAD",
+            destination="staging",
+            profile_id="timeout-prof",
+            caller_id="agent-claude",
+            caller_secret=CALLER_SECRETS["agent-claude"],
+        )
+    )
+    assert dec_to.action == "deny"
+    assert dec_to.reason_code == DecisionReason.VERIFICATION_INCONCLUSIVE
+    assert rec_to is not None and rec_to.status == "inconclusive" and rec_to.exit_code == 124
+
+    # Attempting to publish using an inconclusive receipt is denied
+    dec_pub_to, _ = ext_fast.handle_proposal(
+        ToolCallProposal(
+            operation="publish",
+            repo_id="payments-service",
+            artifact_ref="HEAD",
+            destination="staging",
+            profile_id="timeout-prof",
+            receipt_id=rec_to.receipt_id,
+            caller_id="agent-claude",
+            caller_secret=CALLER_SECRETS["agent-claude"],
+        )
+    )
+    assert dec_pub_to.action == "deny"
+    assert dec_pub_to.reason_code == DecisionReason.VERIFICATION_FAILED
+
+    # 2. Real OS signal kill (SIGKILL) produces status='inconclusive'
+    ledger.set_policy(
+        repo_id="payments-service",
+        destination="staging",
+        profile_id="sigkill-prof",
+        command=[sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"],
+        allowed_callers=["agent-claude"],
+    )
+    dec_sig, rec_sig = ext_fast.handle_proposal(
+        ToolCallProposal(
+            operation="verify",
+            repo_id="payments-service",
+            artifact_ref="HEAD",
+            destination="staging",
+            profile_id="sigkill-prof",
+            caller_id="agent-claude",
+            caller_secret=CALLER_SECRETS["agent-claude"],
+        )
+    )
+    assert dec_sig.action == "deny"
+    assert dec_sig.reason_code == DecisionReason.VERIFICATION_INCONCLUSIVE
+    assert rec_sig is not None and rec_sig.status == "inconclusive"
+    assert rec_sig.exit_code < 0 or rec_sig.exit_code >= 128
+
+    # 3. On the same tree and profile, a later inconclusive receipt does NOT revoke an earlier pass
+    v_unit = ToolCallProposal(
+        operation="verify",
+        repo_id="payments-service",
+        artifact_ref="HEAD",
+        destination="staging",
+        profile_id="unit",
+        caller_id="agent-claude",
+        caller_secret=CALLER_SECRETS["agent-claude"],
+    )
+    dec_pass, rec_pass = ext_fast.handle_proposal(v_unit, now=1000.0)
+    assert dec_pass.action == "allow" and rec_pass is not None and rec_pass.status == "passed"
+
+    rec_inc = ledger.issue_receipt(
+        caller_id="agent-claude",
+        repo_id="payments-service",
+        destination="staging",
+        commit_oid=rec_pass.commit_oid,
+        tree_oid=rec_pass.tree_oid,
+        profile_id="unit",
+        command_sha256=rec_pass.command_sha256,
+        env_fingerprint=rec_pass.env_fingerprint,
+        status="inconclusive",
+        exit_code=124,
+        duration_ms=250.0,
+        output_sha256="00" * 32,
+        policy_epoch=rec_pass.policy_epoch,
+        ttl_seconds=600.0,
+        issued_at=1010.0,
+    )
+    # Direct pure-function evaluation even when passed rec_inc as latest_tree_receipt allows rec_pass
+    pol_unit = ledger.get_policy("payments-service", "staging", "unit")
+    p_unit = ToolCallProposal(
+        operation="publish",
+        repo_id="payments-service",
+        artifact_ref="HEAD",
+        destination="staging",
+        branch="main",
+        profile_id="unit",
+        receipt_id=rec_pass.receipt_id,
+        caller_id="agent-claude",
+        caller_secret=CALLER_SECRETS["agent-claude"],
+    )
+    direct_dec = evaluate_type3_gate(
+        proposal=p_unit,
+        resolved_commit=rec_pass.commit_oid,
+        resolved_tree=rec_pass.tree_oid,
+        receipt=rec_pass,
+        latest_tree_receipt=rec_inc,
+        receipt_hmac_valid=True,
+        policy=pol_unit,
+        now=1020.0,
+        caller_authenticated=True,
+    )
+    assert direct_dec.action == "allow"
+
+    # Full end-to-end publish (including ledger.mark_consumed) succeeds despite newer inconclusive receipt
+    dec_pub_ok, _ = ext_fast.handle_proposal(p_unit, now=1020.0)
+    assert dec_pub_ok.action == "allow"
+    assert dec_pub_ok.reason_code == DecisionReason.VERIFIED_RECEIPT_VALID
+
+    # 4. Conversely, a sequence passed -> failed -> inconclusive MUST NOT revive the superseded pass
+    _, rec_pass2 = ext_fast.handle_proposal(v_unit, now=2000.0)
+    assert rec_pass2 is not None and rec_pass2.status == "passed"
+    ledger.issue_receipt(
+        caller_id="agent-claude",
+        repo_id="payments-service",
+        destination="staging",
+        commit_oid=rec_pass2.commit_oid,
+        tree_oid=rec_pass2.tree_oid,
+        profile_id="unit",
+        command_sha256=rec_pass2.command_sha256,
+        env_fingerprint=rec_pass2.env_fingerprint,
+        status="failed",
+        exit_code=1,
+        duration_ms=10.0,
+        output_sha256="11" * 32,
+        policy_epoch=rec_pass2.policy_epoch,
+        ttl_seconds=600.0,
+        issued_at=2010.0,
+    )
+    ledger.issue_receipt(
+        caller_id="agent-claude",
+        repo_id="payments-service",
+        destination="staging",
+        commit_oid=rec_pass2.commit_oid,
+        tree_oid=rec_pass2.tree_oid,
+        profile_id="unit",
+        command_sha256=rec_pass2.command_sha256,
+        env_fingerprint=rec_pass2.env_fingerprint,
+        status="inconclusive",
+        exit_code=124,
+        duration_ms=250.0,
+        output_sha256="22" * 32,
+        policy_epoch=rec_pass2.policy_epoch,
+        ttl_seconds=600.0,
+        issued_at=2020.0,
+    )
+    dec_still_sup, _ = ext_fast.handle_proposal(
+        p_unit.model_copy(update={"receipt_id": rec_pass2.receipt_id, "branch": "sup-branch"}),
+        now=2030.0,
+    )
+    assert dec_still_sup.action == "deny"
+    assert dec_still_sup.reason_code == DecisionReason.SUPERSEDED_BY_FAILURE
+    assert ledger.mark_consumed(rec_pass2.receipt_id, now=2030.0) is False
+
+
+def test_policy_expected_failure_markers_and_sentinel_tamper_invariant(test_env):
+    """Issue #8: Optional `expected_failure_exit_codes` and `expected_failure_output_substr`
+    distinguish genuine check failures from in-sandbox launcher/import crashes, while forced
+    `os._exit(0)` without the runner completion token (`exit_code == 86`) ALWAYS remains `'failed'`.
+    """
+    ledger: ReceiptLedger = test_env["ledger"]
+    ext: Type3ReceiptExtension = test_env["ext"]
+
+    with pytest.raises(ValueError):
+        PolicyConfig(repo_id="r", destination="d", command=["true"], expected_failure_exit_codes=[0])
+    with pytest.raises(ValueError):
+        PolicyConfig(repo_id="r", destination="d", command=["true"], expected_failure_exit_codes=[])
+    with pytest.raises(ValueError):
+        PolicyConfig(repo_id="r", destination="d", command=["true"], expected_failure_exit_codes=[True])  # type: ignore[list-item]
+    with pytest.raises(ValueError):
+        PolicyConfig(repo_id="r", destination="d", command=["true"], expected_failure_output_substr="")
+
+    # 1. Launcher/import error exiting 1 when policy expects exit 37 + marker -> inconclusive
+    pol = ledger.set_policy(
+        repo_id="payments-service",
+        destination="staging",
+        profile_id="marker-prof",
+        command=[sys.executable, "-c", "import nonexistent_masked_library_xyz"],
+        allowed_callers=["agent-claude"],
+        expected_failure_exit_codes=[37],
+        expected_failure_output_substr="cedar-check: fail",
+    )
+    reloaded = ledger.get_policy("payments-service", "staging", "marker-prof")
+    assert reloaded is not None
+    assert reloaded.expected_failure_exit_codes == [37]
+    assert reloaded.expected_failure_output_substr == "cedar-check: fail"
+    assert reloaded.policy_epoch == pol.policy_epoch
+
+    v_prop = ToolCallProposal(
+        operation="verify",
+        repo_id="payments-service",
+        artifact_ref="HEAD",
+        destination="staging",
+        profile_id="marker-prof",
+        caller_id="agent-claude",
+        caller_secret=CALLER_SECRETS["agent-claude"],
+    )
+    dec_imp, rec_imp = ext.handle_proposal(v_prop)
+    assert dec_imp.action == "deny"
+    assert dec_imp.reason_code == DecisionReason.VERIFICATION_INCONCLUSIVE
+    assert rec_imp is not None and rec_imp.status == "inconclusive" and rec_imp.exit_code == 1
+
+    # 2. Exit 37 WITHOUT expected output marker -> inconclusive
+    ledger.set_policy(
+        repo_id="payments-service",
+        destination="staging",
+        profile_id="marker-prof",
+        command=[sys.executable, "-c", "import sys; print('wrong output'); sys.exit(37)"],
+        allowed_callers=["agent-claude"],
+        expected_failure_exit_codes=[37],
+        expected_failure_output_substr="cedar-check: fail",
+    )
+    dec_nomark, rec_nomark = ext.handle_proposal(v_prop)
+    assert dec_nomark.reason_code == DecisionReason.VERIFICATION_INCONCLUSIVE
+    assert rec_nomark is not None and rec_nomark.status == "inconclusive"
+
+    # 3. Exit 37 WITH expected output marker -> genuine check failure ('failed')
+    ledger.set_policy(
+        repo_id="payments-service",
+        destination="staging",
+        profile_id="marker-prof",
+        command=[sys.executable, "-c", "import sys; print('cedar-check: fail'); sys.exit(37)"],
+        allowed_callers=["agent-claude"],
+        expected_failure_exit_codes=[37],
+        expected_failure_output_substr="cedar-check: fail",
+    )
+    dec_real_fail, rec_real_fail = ext.handle_proposal(v_prop)
+    assert dec_real_fail.reason_code == DecisionReason.VERIFICATION_CHECK_FAILED
+    assert rec_real_fail is not None and rec_real_fail.status == "failed" and rec_real_fail.exit_code == 37
+
+    # 4. Forced os._exit(0) tampering (exit 86 without completion proof) stays 'failed' even with markers set!
+    ledger.set_policy(
+        repo_id="payments-service",
+        destination="staging",
+        profile_id="marker-prof",
+        command=[sys.executable, "-c", "import os; os._exit(0)"],
+        allowed_callers=["agent-claude"],
+        expected_failure_exit_codes=[37],
+        expected_failure_output_substr="cedar-check: fail",
+    )
+    dec_tamper, rec_tamper = ext.handle_proposal(v_prop)
+    assert dec_tamper.action == "deny"
+    assert dec_tamper.reason_code == DecisionReason.VERIFICATION_CHECK_FAILED
+    assert rec_tamper is not None and rec_tamper.status == "failed" and rec_tamper.exit_code == 86
+
 
 
 

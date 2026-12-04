@@ -12,23 +12,26 @@ extending them with:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import io
 import os
+import platform
 import re
 import secrets
 import shlex
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Iterator, Literal, Sequence
 
 _SAFE_REF_RE = re.compile(r"^(HEAD|[0-9a-fA-F]{7,64}|refs/[A-Za-z0-9._/-]+|[A-Za-z0-9._/-]+)$")
 
@@ -85,12 +88,165 @@ def _sbpl_string(path: str) -> str:
     return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+# ── Linux seccomp-bpf AF_UNIX filter & exposed-mount socket discovery ────────
+# Classic BPF (`struct sock_filter`: `<HBBI`) constants from `<linux/filter.h>` & `<linux/seccomp.h>`.
+_BPF_LD_W_ABS = 0x20
+_BPF_ALU_AND_K = 0x54
+_BPF_JMP_JEQ_K = 0x15
+_BPF_JMP_JGE_K = 0x35
+_BPF_RET_K = 0x06
+
+_SECCOMP_RET_KILL_PROCESS = 0x80000000
+_SECCOMP_RET_ERRNO = 0x00050000
+_SECCOMP_RET_ALLOW = 0x7FFF0000
+_LINUX_EACCES = 13
+_LINUX_AF_UNIX = 1
+_LINUX_SOCK_STREAM = 1
+# Strip SOCK_CLOEXEC (0o2000000 = 0x80000) | SOCK_NONBLOCK (0o4000 = 0x800) when checking socketpair type.
+_LINUX_SOCK_TYPE_MASK = 0xFFF7F7FF
+_X32_SYSCALL_BIT = 0x40000000
+
+# `(AUDIT_ARCH_*, __NR_socket, __NR_socketpair)` for supported little-endian 64-bit Linux ABIs.
+_LINUX_SECCOMP_ARCHES: dict[str, tuple[int, int, int]] = {
+    "x86_64": (0xC000003E, 41, 53),
+    "amd64": (0xC000003E, 41, 53),
+    "aarch64": (0xC00000B7, 198, 199),
+    "arm64": (0xC00000B7, 198, 199),
+}
+
+
+def build_linux_seccomp_bpf(machine: str | None = None) -> bytes:
+    """Assemble a 16-instruction cBPF filter for `bwrap --seccomp` blocking pathname `AF_UNIX` IPC.
+
+    Denies `socket(AF_UNIX, ...)` with `EACCES` (closing pathname `connect`/`sendto`/`bind` against
+    any socket file inside mounted read-only directories such as `/usr` or `/etc`, while libc NSS
+    cleanly falls back to files on `EACCES`). Permits anonymous `socketpair(AF_UNIX, SOCK_STREAM, ...)`
+    used by Python's `asyncio` self-pipe (which the kernel marks connected at creation and refuses
+    to re-connect or `sendto` a pathname), while denying `SOCK_DGRAM`/other `AF_UNIX` `socketpair`s.
+    """
+    mach = (machine or platform.machine()).lower()
+    spec = _LINUX_SECCOMP_ARCHES.get(mach)
+    if spec is None:
+        raise SandboxUnavailable(
+            f"Linux verify seccomp filter does not support architecture {mach!r}"
+        )
+    audit_arch, nr_socket, nr_socketpair = spec
+    insns = (
+        # 0: A = seccomp_data.arch (offset 4)
+        (_BPF_LD_W_ABS, 0, 0, 4),
+        # 1: arch == audit_arch ? -> 2 : -> 15 (KILL_PROCESS prevents ia32 int 0x80 socketcall bypass)
+        (_BPF_JMP_JEQ_K, 0, 13, audit_arch),
+        # 2: A = seccomp_data.nr (offset 0)
+        (_BPF_LD_W_ABS, 0, 0, 0),
+        # 3: nr >= 0x40000000 (x32 ABI / negative nr) ? -> 14 (ERRNO|EACCES) : -> 4
+        (_BPF_JMP_JGE_K, 10, 0, _X32_SYSCALL_BIT),
+        # 4: nr == __NR_socket ? -> 6 : -> 5
+        (_BPF_JMP_JEQ_K, 1, 0, nr_socket),
+        # 5: nr == __NR_socketpair ? -> 8 : -> 13 (ALLOW)
+        (_BPF_JMP_JEQ_K, 2, 7, nr_socketpair),
+        # 6: socket(): A = low 32 bits of args[0] (int domain, offset 16; matches kernel int truncation)
+        (_BPF_LD_W_ABS, 0, 0, 16),
+        # 7: domain == AF_UNIX ? -> 14 (ERRNO|EACCES) : -> 13 (ALLOW)
+        (_BPF_JMP_JEQ_K, 6, 5, _LINUX_AF_UNIX),
+        # 8: socketpair(): A = low 32 bits of args[0] (int domain, offset 16)
+        (_BPF_LD_W_ABS, 0, 0, 16),
+        # 9: domain == AF_UNIX ? -> 10 : -> 13 (ALLOW)
+        (_BPF_JMP_JEQ_K, 0, 3, _LINUX_AF_UNIX),
+        # 10: A = low 32 bits of args[1] (int type, offset 24)
+        (_BPF_LD_W_ABS, 0, 0, 24),
+        # 11: strip SOCK_CLOEXEC | SOCK_NONBLOCK
+        (_BPF_ALU_AND_K, 0, 0, _LINUX_SOCK_TYPE_MASK),
+        # 12: base_type == SOCK_STREAM ? -> 13 (ALLOW) : -> 14 (ERRNO|EACCES)
+        (_BPF_JMP_JEQ_K, 0, 1, _LINUX_SOCK_STREAM),
+        # 13: ALLOW
+        (_BPF_RET_K, 0, 0, _SECCOMP_RET_ALLOW),
+        # 14: ERRNO | EACCES
+        (_BPF_RET_K, 0, 0, _SECCOMP_RET_ERRNO | _LINUX_EACCES),
+        # 15: KILL_PROCESS
+        (_BPF_RET_K, 0, 0, _SECCOMP_RET_KILL_PROCESS),
+    )
+    return b"".join(struct.pack("<HBBI", code, jt, jf, k) for code, jt, jf, k in insns)
+
+
+@contextlib.contextmanager
+def _open_linux_seccomp_fd() -> Iterator[int | None]:
+    """Yield a readable pipe fd carrying the compiled cBPF filter on Linux, or None elsewhere."""
+    if not sys.platform.startswith("linux"):
+        yield None
+        return
+    bpf = build_linux_seccomp_bpf()
+    r_fd, w_fd = os.pipe()
+    try:
+        os.write(w_fd, bpf)
+    finally:
+        os.close(w_fd)
+    try:
+        yield r_fd
+    finally:
+        try:
+            os.close(r_fd)
+        except OSError:
+            pass
+
+
+def _discover_unix_sockets(root: str) -> list[str]:
+    """Return canonical paths of any `S_IFSOCK` entries inside `root` without following symlinks.
+
+    Uses `os.scandir` `DirEntry` `d_type` fast paths so regular files and directories incur zero
+    `lstat` syscalls on ext4/xfs/tmpfs/apfs. Raises `SandboxUnavailable` if a socket path contains
+    control characters that should never appear in a mount target.
+    """
+    found: list[str] = []
+    stack = [os.path.realpath(root)]
+    seen_dirs: set[tuple[int, int]] = set()
+    while stack:
+        cur = stack.pop()
+        try:
+            st_dir = os.lstat(cur)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st_dir.st_mode):
+            if stat.S_ISSOCK(st_dir.st_mode):
+                if any(ord(ch) < 32 for ch in cur):
+                    raise SandboxUnavailable(f"exposed Unix socket path contains control characters: {cur!r}")
+                found.append(cur)
+            continue
+        key = (st_dir.st_dev, st_dir.st_ino)
+        if key in seen_dirs:
+            continue
+        seen_dirs.add(key)
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                            continue
+                        if entry.is_file(follow_symlinks=False):
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISSOCK(st.st_mode):
+                        if any(ord(ch) < 32 for ch in entry.path):
+                            raise SandboxUnavailable(
+                                f"exposed Unix socket path contains control characters: {entry.path!r}"
+                            )
+                        found.append(entry.path)
+        except OSError:
+            continue
+    return sorted(set(found))
+
+
 def _sandbox_argv(
     command: list[str],
     snap_dir: str,
     protected_paths: Sequence[str] = (),
     *,
     scratch_dir: str | None = None,
+    seccomp_fd: int | None = None,
 ) -> list[str] | None:
     """Wrap `command` in the host's OS sandbox, or return None if no backend is installed.
 
@@ -162,6 +318,7 @@ def _sandbox_argv(
                 "--unshare-all",
                 "--die-with-parent",
                 "--new-session",
+                *(["--seccomp", str(seccomp_fd)] if seccomp_fd is not None else []),
                 "--dev", "/dev",
                 "--proc", "/proc",
                 "--tmpfs", "/tmp",
@@ -198,6 +355,25 @@ def _sandbox_argv(
                     elif _is_within(src, path):
                         # A mount of a protected directory's child exposes that child too.
                         masks[dest] = True
+            # Defense-in-depth alongside `--seccomp`: mask any `S_IFSOCK` files inside custom
+            # interpreter mounts (and non-default system roots) with `/dev/null` across aliases.
+            scan_roots = {src for src, _ in mounts} | {
+                os.path.realpath(p)
+                for p in _LINUX_SYSTEM_DIRS
+                if p not in _DEFAULT_LINUX_SYSTEM_DIRS and not os.path.islink(p)
+            }
+            for scan_root in sorted(scan_roots):
+                for sock_path in _discover_unix_sockets(scan_root):
+                    for src, dest in exposed:
+                        if _is_within(sock_path, src):
+                            target = os.path.normpath(
+                                os.path.join(dest, os.path.relpath(sock_path, src))
+                            )
+                            if any(ord(ch) < 32 for ch in target):
+                                raise SandboxUnavailable(
+                                    f"exposed Unix socket alias contains control characters: {target!r}"
+                                )
+                            masks.setdefault(target, False)
             hidden_dirs: list[str] = []
             for path in sorted(masks, key=lambda p: (p.count("/"), p)):
                 if any(_is_within(path, parent) for parent in hidden_dirs):
@@ -218,7 +394,8 @@ def _sandbox_argv(
     return None
 
 
-_LINUX_SYSTEM_DIRS = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt")
+_DEFAULT_LINUX_SYSTEM_DIRS = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt")
+_LINUX_SYSTEM_DIRS = _DEFAULT_LINUX_SYSTEM_DIRS
 _SYSTEM_PREFIXES = _LINUX_SYSTEM_DIRS + ("/System", "/Library", "/Applications")
 
 
@@ -289,23 +466,26 @@ def sandbox_available() -> bool:
     earlier pass on the same tree.
     """
     with tempfile.TemporaryDirectory(prefix="nlip-se-probe-") as probe_dir:
-        argv = _sandbox_argv(["/bin/sh", "-c", "exit 0"], probe_dir)
-        if argv is None:
-            return False
         try:
-            return (
-                subprocess.run(
-                    argv,
-                    cwd=os.path.realpath(probe_dir),
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=10.0,
-                    check=False,
-                ).returncode
-                == 0
-            )
-        except (OSError, subprocess.TimeoutExpired):
+            with _open_linux_seccomp_fd() as seccomp_fd:
+                argv = _sandbox_argv(["/bin/sh", "-c", "exit 0"], probe_dir, seccomp_fd=seccomp_fd)
+                if argv is None:
+                    return False
+                pass_fds = (seccomp_fd,) if seccomp_fd is not None else ()
+                return (
+                    subprocess.run(
+                        argv,
+                        cwd=os.path.realpath(probe_dir),
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        pass_fds=pass_fds,
+                        timeout=10.0,
+                        check=False,
+                    ).returncode
+                    == 0
+                )
+        except (OSError, subprocess.TimeoutExpired, SandboxUnavailable):
             return False
 
 
@@ -518,11 +698,13 @@ def compute_env_fingerprint(
     pinned_file_sha256: dict[str, str] | None = None,
     isolation: str = "required",
     post_verify_command: list[str] | None = None,
+    expected_failure_exit_codes: Sequence[int] | None = None,
+    expected_failure_output_substr: str | None = None,
 ) -> tuple[str, str]:
     """Return `(command_sha256, env_fingerprint)` using unambiguous length-prefixed encoding.
 
-    `command_sha256` also binds the verify isolation mode, so a receipt minted without the
-    sandbox cannot satisfy a gate that requires it.
+    `command_sha256` also binds the verify isolation mode and any policy failure-classification
+    markers, so a receipt minted under weaker settings cannot satisfy a stricter gate.
     """
     parts = [f"{len(arg)}:{arg}" for arg in command]
     if pinned_file_sha256:
@@ -532,6 +714,11 @@ def compute_env_fingerprint(
     if post_verify_command:
         for arg in post_verify_command:
             parts.append(f"post:{len(arg)}:{arg}")
+    if expected_failure_exit_codes is not None:
+        codes_canon = ",".join(str(int(c)) for c in sorted(set(expected_failure_exit_codes)))
+        parts.append(f"fail_codes:{len(codes_canon)}:{codes_canon}")
+    if expected_failure_output_substr is not None:
+        parts.append(f"fail_substr:{len(expected_failure_output_substr)}:{expected_failure_output_substr}")
     cmd_canon = "|".join(parts).encode("utf-8")
     command_sha256 = hashlib.sha256(cmd_canon).hexdigest()
     env_meta = f"py={sys.version_info.major}.{sys.version_info.minor}|platform={sys.platform}".encode(
@@ -544,7 +731,14 @@ def compute_env_fingerprint(
 _PROBE_SCRIPT = 'case "$1" in */*) test -x "$1" ;; *) command -v "$1" >/dev/null ;; esac'
 
 
-def _probe_wrapped(sandbox_prefix: list[str], executable: str, cwd: str, env: dict[str, str]) -> None:
+def _probe_wrapped(
+    sandbox_prefix: list[str],
+    executable: str,
+    cwd: str,
+    env: dict[str, str],
+    *,
+    pass_fds: Sequence[int] = (),
+) -> None:
     """Start this run's exact sandbox configuration with a no-op that only finds `executable`.
 
     The generic probe in `sandbox_available` does not use the run's mounts and masks. Without
@@ -553,8 +747,16 @@ def _probe_wrapped(sandbox_prefix: list[str], executable: str, cwd: str, env: di
     """
     probe = [*sandbox_prefix, "/bin/sh", "-c", _PROBE_SCRIPT, "sh", executable]
     try:
-        proc = subprocess.run(probe, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=10.0)
+        proc = subprocess.run(
+            probe,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            pass_fds=tuple(pass_fds),
+            timeout=10.0,
+        )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise SandboxUnavailable(f"sandbox setup probe failed: {exc}") from exc
     if proc.returncode != 0:
@@ -711,6 +913,48 @@ def _make_scratch_tree_writable(root: str) -> None:
                 pass
 
 
+_SENTINEL_MISSING_MARKER = b"[nlip-se] verification exited 0 without runner completion proof"
+
+
+def is_environmental_exit_code(exit_code: int) -> bool:
+    """Return True when `exit_code` reflects post-start infrastructure or signal termination
+    rather than a check assertion outcome.
+
+    - `124`: verification timeout (`subprocess.TimeoutExpired`)
+    - `< 0`: killed directly by an OS signal (`-signum`, e.g. `-9` SIGKILL / OOM)
+    - `126`, `127`: POSIX exec permission / dynamic-linker / command-not-found inside sandbox
+    - `>= 128`: shell / `bwrap` signal-death convention (`128 + signum`, e.g. `137` SIGKILL)
+
+    Exit `86` from missing runner completion proof (`os._exit(0)` tampering) is deliberately NOT
+    treated as environmental: attempting to spoof a passing exit is a check failure.
+    """
+    return exit_code == 124 or exit_code < 0 or exit_code >= 126
+
+
+def classify_verification_outcome(
+    exit_code: int,
+    output_bytes: bytes = b"",
+    *,
+    expected_failure_exit_codes: Sequence[int] | None = None,
+    expected_failure_output_substr: str | None = None,
+) -> Literal["passed", "failed", "inconclusive"]:
+    """Classify a completed verification run as `'passed'`, `'failed'`, or `'inconclusive'`."""
+    if exit_code == 0:
+        return "passed"
+    if exit_code == 86 and _SENTINEL_MISSING_MARKER in output_bytes:
+        return "failed"
+    if is_environmental_exit_code(exit_code):
+        if expected_failure_exit_codes is None or exit_code not in expected_failure_exit_codes:
+            return "inconclusive"
+    if expected_failure_exit_codes is not None and exit_code not in expected_failure_exit_codes:
+        return "inconclusive"
+    if expected_failure_output_substr is not None:
+        decoded = output_bytes.decode("utf-8", errors="replace")
+        if expected_failure_output_substr not in decoded:
+            return "inconclusive"
+    return "failed"
+
+
 def run_verification_in_snapshot(
     repo_path: str,
     tree_oid: str,
@@ -721,6 +965,9 @@ def run_verification_in_snapshot(
     sandbox: str = "required",
     protected_paths: Sequence[str] = (),
     post_verify_command: list[str] | None = None,
+    expected_failure_exit_codes: Sequence[int] | None = None,
+    expected_failure_output_substr: str | None = None,
+    output_sink: list[bytes] | None = None,
 ) -> tuple[int, float, str, str, str]:
     """Run `command` inside a manifest-verified isolated temporary snapshot of `tree_oid`.
 
@@ -744,7 +991,12 @@ def run_verification_in_snapshot(
         )
 
     command_sha256, env_fingerprint = compute_env_fingerprint(
-        command, pinned_file_sha256, sandbox, post_verify_command
+        command,
+        pinned_file_sha256,
+        sandbox,
+        post_verify_command,
+        expected_failure_exit_codes=expected_failure_exit_codes,
+        expected_failure_output_substr=expected_failure_output_substr,
     )
     with (
         tempfile.TemporaryDirectory(prefix="nlip-se-verify-") as snap_dir,
@@ -786,35 +1038,53 @@ def run_verification_in_snapshot(
 
         try:
             _set_readonly_tree(snap_real)
-            argv = exec_command
             if sandbox == "required":
-                wrapped = _sandbox_argv(
-                    exec_command,
-                    snap_dir,
-                    protected_paths,
-                    scratch_dir=scratch_dir,
-                )
-                if wrapped is None:
-                    raise SandboxUnavailable("OS sandbox backend disappeared after probe")
-                _probe_wrapped(
-                    wrapped[: len(wrapped) - len(exec_command)],
-                    exec_command[0],
-                    snap_real,
-                    clean_env,
-                )
-                argv = wrapped
+                with _open_linux_seccomp_fd() as probe_fd:
+                    probe_wrapped = _sandbox_argv(
+                        exec_command,
+                        snap_dir,
+                        protected_paths,
+                        scratch_dir=scratch_dir,
+                        seccomp_fd=probe_fd,
+                    )
+                    if probe_wrapped is None:
+                        raise SandboxUnavailable("OS sandbox backend disappeared after probe")
+                    _probe_wrapped(
+                        probe_wrapped[: len(probe_wrapped) - len(exec_command)],
+                        exec_command[0],
+                        snap_real,
+                        clean_env,
+                        pass_fds=(probe_fd,) if probe_fd is not None else (),
+                    )
             t0 = time.perf_counter()
             try:
-                proc = subprocess.Popen(
-                    argv,
-                    cwd=snap_real,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    env=clean_env,
-                    shell=False,
-                    start_new_session=True,
-                )
+                with _open_linux_seccomp_fd() as run_fd:
+                    if sandbox == "required":
+                        wrapped = _sandbox_argv(
+                            exec_command,
+                            snap_dir,
+                            protected_paths,
+                            scratch_dir=scratch_dir,
+                            seccomp_fd=run_fd,
+                        )
+                        if wrapped is None:
+                            raise SandboxUnavailable("OS sandbox backend disappeared after probe")
+                        argv = wrapped
+                        run_pass_fds: tuple[int, ...] = (run_fd,) if run_fd is not None else ()
+                    else:
+                        argv = exec_command
+                        run_pass_fds = ()
+                    proc = subprocess.Popen(
+                        argv,
+                        cwd=snap_real,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL,
+                        env=clean_env,
+                        shell=False,
+                        start_new_session=True,
+                        pass_fds=run_pass_fds,
+                    )
             except OSError as exc:
                 raise ArtifactError(f"could not start verification command: {exc}") from exc
             try:
@@ -839,12 +1109,14 @@ def run_verification_in_snapshot(
                 actual_bytes = _read_sentinel_bytes(sentinel_path)
                 if not hmac.compare_digest(actual_bytes, expected_token.encode("ascii")):
                     exit_code = 86
-                    output_bytes += b"\n[nlip-se] verification exited 0 without runner completion proof"
+                    output_bytes += b"\n" + _SENTINEL_MISSING_MARKER
             duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         finally:
             _restore_writable_tree(snap_real)
             _make_scratch_tree_writable(scratch_real)
 
+    if output_sink is not None:
+        output_sink.append(output_bytes)
     output_sha256 = hashlib.sha256(output_bytes).hexdigest()
     return exit_code, duration_ms, output_sha256, command_sha256, env_fingerprint
 
