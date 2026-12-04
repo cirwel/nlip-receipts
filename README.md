@@ -61,7 +61,7 @@ This project builds on the author's prior open-source Hermes plugin [`hermes-rec
 ```bash
 make setup
 ```
-*(Creates `.venv` and installs `nlip_sdk` and `nlip_server` directly from `github.com/nlip-project` along with `fastapi`, `pydantic`, `httpx`, and `pytest`.)*
+*(Creates `.venv` and installs `nlip_sdk` and `nlip_server` from `github.com/nlip-project` at pinned commits, along with `fastapi`, `pydantic`, `httpx`, and `pytest` at the versions in `constraints.txt`, taken from the last green CI run.)*
 
 ### Run Unit & Integration Tests (`make test`)
 ```bash

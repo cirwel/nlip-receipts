@@ -10,10 +10,10 @@ all: test eval demo
 setup:
 	$(SYS_PYTHON) -m venv .venv
 	$(PIP) install --upgrade pip
-	$(PIP) install pydantic fastapi uvicorn httpx pytest python-multipart \
-		"nlip_sdk @ git+https://github.com/nlip-project/nlip_sdk.git" \
-		"nlip-server @ git+https://github.com/nlip-project/nlip_server.git"
-	$(PIP) install -e .
+	$(PIP) install -c constraints.txt pydantic fastapi uvicorn httpx pytest python-multipart \
+		"nlip_sdk @ git+https://github.com/nlip-project/nlip_sdk.git@b7a7c8ea56f89d2cd05b9a1411d0d90c37a16557" \
+		"nlip-server @ git+https://github.com/nlip-project/nlip_server.git@acdbfc1a0dd1288675128ecc10c9809ec884f51e"
+	$(PIP) install -c constraints.txt -e .
 
 test:
 	PYTHONPATH=. $(PYTEST) -v
