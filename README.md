@@ -54,14 +54,15 @@ This project builds on the author's prior open-source Hermes plugin [`hermes-rec
 ## 4. Quickstart & Reproducing Results
 
 ### Prerequisites
-- Python 3.10+ (tested with Python 3.12) and `git`
+- Python 3.11+ (tested with 3.12 on Linux in CI and 3.13 and 3.14 on macOS) and `git`. The pinned `fastapi` does not install on 3.10.
+- On macOS, use a Python installed outside your home directory (Homebrew or python.org). The sandbox refuses an interpreter under `/Users` (for example one from `pyenv` or `uv`), so `verify` fails closed and most tests fail with `SANDBOX_UNAVAILABLE`. Pass it explicitly if needed: `make setup SYS_PYTHON=/opt/homebrew/bin/python3.13`.
 - An OS sandbox for `verify`: `sandbox-exec` (built into macOS) or `bwrap` (Linux: `apt install bubblewrap`). Without one, `verify` fails closed with `SANDBOX_UNAVAILABLE`; see [`SECURITY.md`](SECURITY.md#threat-model-and-limitations).
 
 ### Setup
 ```bash
 make setup
 ```
-*(Creates `.venv` and installs `nlip_sdk` and `nlip_server` from `github.com/nlip-project` at pinned commits, along with `fastapi`, `pydantic`, `httpx`, and `pytest` at the versions in `constraints.txt`, taken from the last green CI run.)*
+*(Creates `.venv` and installs `nlip_sdk` and `nlip_server` from `github.com/nlip-project` at pinned commits, along with `fastapi`, `uvicorn`, `pydantic`, `httpx`, `python-multipart`, `pytest` and their dependencies at the versions in `constraints.txt`, captured from a passing CI run on 2026-12-02.)*
 
 ### Run Unit & Integration Tests (`make test`)
 ```bash
