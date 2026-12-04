@@ -1,6 +1,7 @@
 """nlip-receipts: Type-3 Security Extension for Execution-Attested Side-Effect Gating over NLIP."""
 
 from .schemas import (
+    DecisionReason,
     PolicyConfig,
     ToolCallProposal,
     Type3Decision,
@@ -14,6 +15,7 @@ from .ledger import ReceiptLedger
 from .gate import Type3ReceiptExtension, evaluate_type3_gate
 
 __all__ = [
+    "DecisionReason",
     "PolicyConfig",
     "ReceiptLedger",
     "ToolCallProposal",

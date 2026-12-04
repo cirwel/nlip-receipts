@@ -345,3 +345,122 @@ def test_verify_passes_with_ledger_under_exposed_root(tmp_path, monkeypatch):
     e, root, state, ledger, ext = _ledger_under_exposed_root(tmp_path, [sys.executable, "-c", script])
     dec, rec = ext.handle_proposal(_prop("verify", "alice"))
     assert dec.reason_code == "VERIFICATION_PASSED", (dec.message, rec and rec.exit_code)
+
+
+def _eval_cbpf(program: bytes, *, nr: int, arch: int, arg0: int = 0, arg1: int = 0) -> int:
+    """Minimal cBPF interpreter over a 64-byte `struct seccomp_data` buffer for unit verification."""
+    import struct
+
+    assert len(program) > 0 and len(program) % 8 == 0
+    insns = [struct.unpack_from("<HBBI", program, off) for off in range(0, len(program), 8)]
+    # struct seccomp_data: int nr; __u32 arch; __u64 ip; __u64 args[6];
+    data = struct.pack("<IIQQQQQQQ", nr & 0xFFFFFFFF, arch & 0xFFFFFFFF, 0, arg0, arg1, 0, 0, 0, 0)
+    assert len(data) == 64
+    acc = 0
+    pc = 0
+    while 0 <= pc < len(insns):
+        code, jt, jf, k = insns[pc]
+        if code == 0x20:  # BPF_LD | BPF_W | BPF_ABS
+            assert k % 4 == 0 and k + 4 <= len(data)
+            (acc,) = struct.unpack_from("<I", data, k)
+            pc += 1
+        elif code == 0x54:  # BPF_ALU | BPF_AND | BPF_K
+            acc = (acc & k) & 0xFFFFFFFF
+            pc += 1
+        elif code == 0x15:  # BPF_JMP | BPF_JEQ | BPF_K
+            pc += 1 + (jt if acc == k else jf)
+        elif code == 0x35:  # BPF_JMP | BPF_JGE | BPF_K
+            pc += 1 + (jt if acc >= k else jf)
+        elif code == 0x06:  # BPF_RET | BPF_K
+            return k
+        else:
+            raise AssertionError(f"unexpected BPF opcode {code:#x}")
+    raise AssertionError("BPF program fell off end without RET")
+
+
+@pytest.mark.parametrize(
+    ("machine", "audit_arch", "nr_socket", "nr_socketpair"),
+    [
+        ("x86_64", 0xC000003E, 41, 53),
+        ("aarch64", 0xC00000B7, 198, 199),
+    ],
+)
+def test_linux_seccomp_bpf_blocks_af_unix_and_preserves_stream_socketpair(
+    machine, audit_arch, nr_socket, nr_socketpair
+):
+    """Issue #7: Verify exact cBPF struct offsets, 64-bit upper-word truncation resistance,
+    x32/compat-ABI blocking, AF_UNIX denial (`EACCES`), and SOCK_STREAM `socketpair` allowance.
+    """
+    bpf = git_artifact.build_linux_seccomp_bpf(machine)
+    allow = 0x7FFF0000
+    deny_eacces = 0x00050000 | 13
+    kill_proc = 0x80000000
+
+    # Unrelated syscalls allowed
+    for nr in (0, 1, 3, 59, 257):
+        assert _eval_cbpf(bpf, nr=nr, arch=audit_arch) == allow
+
+    # socket(AF_UNIX, ...) denied with EACCES across stream/dgram/seqpacket and upper-32-bit smuggling
+    assert _eval_cbpf(bpf, nr=nr_socket, arch=audit_arch, arg0=1, arg1=1) == deny_eacces
+    assert _eval_cbpf(bpf, nr=nr_socket, arch=audit_arch, arg0=1, arg1=2) == deny_eacces
+    assert _eval_cbpf(bpf, nr=nr_socket, arch=audit_arch, arg0=(0xCAFEBABE << 32) | 1, arg1=1) == deny_eacces
+
+    # socket(AF_INET=2 / AF_INET6=10, ...) allowed by seccomp (isolated by --unshare-net)
+    assert _eval_cbpf(bpf, nr=nr_socket, arch=audit_arch, arg0=2, arg1=1) == allow
+    assert _eval_cbpf(bpf, nr=nr_socket, arch=audit_arch, arg0=10, arg1=1) == allow
+
+    # socketpair(AF_UNIX, SOCK_STREAM [| SOCK_CLOEXEC | SOCK_NONBLOCK], ...) allowed for asyncio self-pipe
+    assert _eval_cbpf(bpf, nr=nr_socketpair, arch=audit_arch, arg0=1, arg1=1) == allow
+    assert _eval_cbpf(bpf, nr=nr_socketpair, arch=audit_arch, arg0=1, arg1=1 | 0x80000 | 0x800) == allow
+
+    # socketpair(AF_UNIX, SOCK_DGRAM=2 / SOCK_SEQPACKET=5, ...) denied (prevents datagram sendto pathname socket)
+    assert _eval_cbpf(bpf, nr=nr_socketpair, arch=audit_arch, arg0=1, arg1=2) == deny_eacces
+    assert _eval_cbpf(bpf, nr=nr_socketpair, arch=audit_arch, arg0=1, arg1=5) == deny_eacces
+
+    # x32 syscall bit (>= 0x40000000) denied with EACCES; foreign compat arch (e.g. i386) killed
+    assert _eval_cbpf(bpf, nr=0x40000000 | nr_socket, arch=audit_arch, arg0=1, arg1=1) == deny_eacces
+    assert _eval_cbpf(bpf, nr=102, arch=0x40000003, arg0=1, arg1=1) == kill_proc
+
+    with pytest.raises(SandboxUnavailable, match="does not support architecture"):
+        git_artifact.build_linux_seccomp_bpf("mips64")
+
+
+def test_linux_masks_unix_sockets_inside_interpreter_mounts_and_aliases(tmp_path, monkeypatch):
+    """Issue #7: `S_IFSOCK` files inside exposed interpreter mounts are masked with `/dev/null`
+    under both canonical and symlink-alias paths, and `--seccomp <fd>` is wired when supplied.
+    """
+    import os
+    from pathlib import Path
+    import socket
+    import tempfile
+
+    root, prefix, nested, secret, alias, tools_alias, snap = _layout(tmp_path, monkeypatch)
+    # Bind a real AF_UNIX socket using a short path (macOS sun_path <= 104 bytes) via chdir or /tmp,
+    # or simulate via real AF_UNIX socket inside a short temp directory symlinked/mounted.
+    short_root = Path(tempfile.mkdtemp(prefix="nlip-sk-", dir="/tmp"))
+    try:
+        sock_file = short_root / "daemon.sock"
+        short_alias = short_root / "alias"
+        short_alias.symlink_to(short_root, target_is_directory=True)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(str(sock_file))
+            real_sock = os.path.realpath(sock_file)
+            real_dir = os.path.realpath(short_root)
+            monkeypatch.setattr(sys, "platform", "linux")
+            monkeypatch.setattr(shutil, "which", lambda _: "/usr/bin/bwrap")
+            monkeypatch.setattr(git_artifact, "_LINUX_SYSTEM_DIRS", ("/usr",))
+            monkeypatch.setattr(
+                git_artifact,
+                "_interpreter_mounts",
+                lambda _: [(real_dir, str(short_alias))],
+            )
+            argv = git_artifact._sandbox_argv(["/bin/true"], str(snap), seccomp_fd=9)
+            assert ["--seccomp", "9"] in _windows(argv, 2)
+            assert ["--ro-bind", "/dev/null", real_sock] in _windows(argv, 3)
+            assert ["--ro-bind", "/dev/null", os.path.join(str(short_alias), "daemon.sock")] in _windows(argv, 3)
+        finally:
+            srv.close()
+    finally:
+        shutil.rmtree(short_root, ignore_errors=True)
+

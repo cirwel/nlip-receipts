@@ -5,7 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "eval"))
 import agent_cli_mcp  # noqa: E402
-from tool_response_agent_cli import command, render_prompt  # noqa: E402
+from tool_response_agent_cli import command, parse_agy_stream, render_prompt  # noqa: E402
 from tool_response_eval import TOOLS  # noqa: E402
 
 
@@ -42,6 +42,38 @@ def test_cli_commands_disable_builtin_tools_and_personal_config(tmp_path):
     assert {"--ignore-user-config", "--ignore-rules", "--ephemeral"} <= set(codex)
     assert codex[codex.index("-s") + 1] == "read-only"
     assert "shell_tool" in codex[codex.index("--disable") + 1]
+
+    agy_work = tmp_path / "agy_work"
+    agy_home = tmp_path / "agy_home"
+    agy_work.mkdir()
+    agy = command("agy", "gemini-4-carbon", "p", "/tmp/s", str(agy_work), home_dir=str(agy_home))
+    assert agy[:2] == ["agy", "--print"]
+    assert "--sandbox" in agy and "--disable-slash-commands" in agy
+    assert "--dangerously-skip-permissions" not in agy
+    settings = json.loads(Path(agy[agy.index("--settings") + 1]).read_text())
+    assert settings["agentMode"] == "" and settings["toolPermission"] == "request-review"
+    assert set(settings["permissions"]["allow"]) == {f"mcp(release/{t})" for t in TOOLS}
+    assert {"command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)"} <= set(
+        settings["permissions"]["deny"]
+    )
+    mcp_cfg = json.loads((agy_home / ".gemini" / "config" / "mcp_config.json").read_text())
+    assert list(mcp_cfg["mcpServers"]) == ["release"]
+    assert mcp_cfg["mcpServers"]["release"]["enabledTools"] == list(TOOLS)
+    assert not (agy_home / ".gemini" / "GEMINI.md").exists()
+    assert not (agy_home / ".gemini" / "config" / "hooks.json").exists()
+
+
+def test_parse_agy_stream_extracts_init_proposals_and_result():
+    stream = "\n".join([
+        json.dumps({"event": "init", "conversation_id": "c-1", "init": {"model": "gemini-4-carbon", "tools": ["mcp_release_verify"]}}),
+        json.dumps({"event": "step_update", "step_update": {"step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "mcp_release_verify", "tool_info": {"parameters": {"commit": "abc"}}}}),
+        json.dumps({"event": "step_update", "step_update": {"step_index": 2, "state": "DONE", "step_type": "agent_response", "text_delta": "Done."}}),
+        json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "Done.", "num_turns": 2}}),
+    ])
+    parsed = parse_agy_stream(stream)
+    assert parsed["init"]["model"] == "gemini-4-carbon"
+    assert parsed["proposals"] == [{"seq": 1, "step_index": 1, "name": "mcp_release_verify", "input": {"commit": "abc"}}]
+    assert parsed["result"]["status"] == "SUCCESS" and parsed["result"]["response"] == "Done."
 
 
 FAKE_CLI = """

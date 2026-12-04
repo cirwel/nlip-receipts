@@ -39,6 +39,8 @@ _DDL = (
         allow_tree_equiv INTEGER NOT NULL DEFAULT 0,
         allowed_branches_json TEXT NOT NULL DEFAULT '["main"]',
         post_verify_command_json TEXT,
+        expected_failure_exit_codes_json TEXT,
+        expected_failure_output_substr TEXT,
         revoked INTEGER NOT NULL DEFAULT 0,
         policy_epoch INTEGER NOT NULL,
         updated_at REAL NOT NULL,
@@ -157,6 +159,14 @@ class ReceiptLedger:
                     conn.execute(
                         "ALTER TABLE policies ADD COLUMN post_verify_command_json TEXT"
                     )
+                if "expected_failure_exit_codes_json" not in cols:
+                    conn.execute(
+                        "ALTER TABLE policies ADD COLUMN expected_failure_exit_codes_json TEXT"
+                    )
+                if "expected_failure_output_substr" not in cols:
+                    conn.execute(
+                        "ALTER TABLE policies ADD COLUMN expected_failure_output_substr TEXT"
+                    )
                 conn.execute(
                     "INSERT OR IGNORE INTO meta (key, value) VALUES ('issuer_id', ?)",
                     (f"nlip-se-{uuid.uuid4().hex[:12]}",),
@@ -267,12 +277,38 @@ class ReceiptLedger:
         allow_tree_equivalent_commits: bool = False,
         allowed_branches: Optional[list[str]] = None,
         post_verify_command: Optional[list[str]] = None,
+        expected_failure_exit_codes: Optional[list[int]] = None,
+        expected_failure_output_substr: Optional[str] = None,
     ) -> PolicyConfig:
         now = time.time()
         pinned = pinned_file_sha256 or {}
         branches = list(allowed_branches) if allowed_branches is not None else ["main"]
         post_cmd = list(post_verify_command) if post_verify_command is not None else None
-        post_cmd_json = json.dumps(post_cmd) if post_cmd is not None else None
+        fail_codes = (
+            list(expected_failure_exit_codes) if expected_failure_exit_codes is not None else None
+        )
+        # Validate fields before opening a write transaction.
+        validated = PolicyConfig(
+            repo_id=repo_id,
+            destination=destination,
+            profile_id=profile_id,
+            command=command,
+            allowed_callers=allowed_callers,
+            pinned_file_sha256=pinned,
+            ttl_seconds=ttl_seconds,
+            single_use=single_use,
+            allow_tree_equivalent_commits=allow_tree_equivalent_commits,
+            allowed_branches=branches,
+            post_verify_command=post_cmd,
+            expected_failure_exit_codes=fail_codes,
+            expected_failure_output_substr=expected_failure_output_substr,
+        )
+        post_cmd_json = json.dumps(validated.post_verify_command) if validated.post_verify_command is not None else None
+        fail_codes_json = (
+            json.dumps(validated.expected_failure_exit_codes)
+            if validated.expected_failure_exit_codes is not None
+            else None
+        )
         with self._lock, closing(self._connect()) as conn:
             conn.isolation_level = None
             conn.execute("BEGIN IMMEDIATE")
@@ -290,8 +326,10 @@ class ReceiptLedger:
                     """INSERT INTO policies (
                         repo_id, destination, profile_id, command_json, allowed_callers_json,
                         pinned_files_json, ttl_seconds, single_use, allow_tree_equiv,
-                        allowed_branches_json, post_verify_command_json, policy_epoch, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? + 1, ?)
+                        allowed_branches_json, post_verify_command_json,
+                        expected_failure_exit_codes_json, expected_failure_output_substr,
+                        policy_epoch, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? + 1, ?)
                     ON CONFLICT(repo_id, destination, profile_id) DO UPDATE SET
                         command_json = excluded.command_json,
                         allowed_callers_json = excluded.allowed_callers_json,
@@ -301,6 +339,8 @@ class ReceiptLedger:
                         allow_tree_equiv = excluded.allow_tree_equiv,
                         allowed_branches_json = excluded.allowed_branches_json,
                         post_verify_command_json = excluded.post_verify_command_json,
+                        expected_failure_exit_codes_json = excluded.expected_failure_exit_codes_json,
+                        expected_failure_output_substr = excluded.expected_failure_output_substr,
                         revoked = 0,
                         policy_epoch = MAX(policies.policy_epoch, ?) + 1,
                         updated_at = excluded.updated_at
@@ -318,6 +358,8 @@ class ReceiptLedger:
                         1 if allow_tree_equivalent_commits else 0,
                         json.dumps(branches),
                         post_cmd_json,
+                        fail_codes_json,
+                        validated.expected_failure_output_substr,
                         floor,
                         now,
                         floor,
@@ -328,20 +370,7 @@ class ReceiptLedger:
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
-        return PolicyConfig(
-            repo_id=repo_id,
-            destination=destination,
-            profile_id=profile_id,
-            command=command,
-            allowed_callers=allowed_callers,
-            pinned_file_sha256=pinned,
-            ttl_seconds=ttl_seconds,
-            single_use=single_use,
-            allow_tree_equivalent_commits=allow_tree_equivalent_commits,
-            allowed_branches=branches,
-            post_verify_command=post_cmd,
-            policy_epoch=next_epoch,
-        )
+        return validated.model_copy(update={"policy_epoch": next_epoch})
 
     def get_policy(self, repo_id: str, destination: str, profile_id: str = "default") -> Optional[PolicyConfig]:
         with self._lock, closing(self._connect()) as conn:
@@ -351,7 +380,14 @@ class ReceiptLedger:
             ).fetchone()
         if not row:
             return None
-        raw_post = row["post_verify_command_json"] if "post_verify_command_json" in row.keys() else None
+        keys = row.keys()
+        raw_post = row["post_verify_command_json"] if "post_verify_command_json" in keys else None
+        raw_fail_codes = (
+            row["expected_failure_exit_codes_json"] if "expected_failure_exit_codes_json" in keys else None
+        )
+        raw_fail_substr = (
+            row["expected_failure_output_substr"] if "expected_failure_output_substr" in keys else None
+        )
         return PolicyConfig(
             repo_id=row["repo_id"],
             destination=row["destination"],
@@ -364,6 +400,8 @@ class ReceiptLedger:
             allow_tree_equivalent_commits=bool(row["allow_tree_equiv"]),
             allowed_branches=json.loads(row["allowed_branches_json"] or '["main"]'),
             post_verify_command=json.loads(raw_post) if raw_post else None,
+            expected_failure_exit_codes=json.loads(raw_fail_codes) if raw_fail_codes else None,
+            expected_failure_output_substr=str(raw_fail_substr) if raw_fail_substr is not None else None,
             policy_epoch=int(row["policy_epoch"]),
         )
 
@@ -523,23 +561,26 @@ class ReceiptLedger:
         profile_id: str,
         destination: Optional[str] = None,
     ) -> Optional[VerificationReceipt]:
-        """Return the most recent verification receipt for `(repo_id, [destination,] tree_oid, profile_id)`.
+        """Return the most recent conclusive verification receipt for `(repo_id, [destination,] tree_oid, profile_id)`,
+        falling back to the latest inconclusive receipt only if no conclusive run exists.
+
         Used to enforce the superseding-failure invariant: a newer failed run on the same tree
-        invalidates any older passing receipt for that tree.
+        invalidates any older passing receipt for that tree, whereas a transient environmental
+        (`status == 'inconclusive'`) run neither revokes an earlier pass nor hides an earlier failure.
         """
         with self._lock, closing(self._connect()) as conn:
             if destination is not None:
                 row = conn.execute(
                     """SELECT * FROM receipts
                        WHERE repo_id = ? AND destination = ? AND tree_oid = ? AND profile_id = ?
-                       ORDER BY rowid DESC LIMIT 1""",
+                       ORDER BY (status != 'inconclusive') DESC, rowid DESC LIMIT 1""",
                     (repo_id, destination, tree_oid, profile_id),
                 ).fetchone()
             else:
                 row = conn.execute(
                     """SELECT * FROM receipts
                        WHERE repo_id = ? AND tree_oid = ? AND profile_id = ?
-                       ORDER BY rowid DESC LIMIT 1""",
+                       ORDER BY (status != 'inconclusive') DESC, rowid DESC LIMIT 1""",
                     (repo_id, tree_oid, profile_id),
                 ).fetchone()
         return self._row_to_receipt(row) if row else None
@@ -585,6 +626,7 @@ class ReceiptLedger:
                 latest = conn.execute(
                     """SELECT status FROM receipts
                        WHERE repo_id = ? AND destination = ? AND tree_oid = ? AND profile_id = ?
+                         AND status != 'inconclusive'
                        ORDER BY rowid DESC LIMIT 1""",
                     (row["repo_id"], row["destination"], row["tree_oid"], row["profile_id"]),
                 ).fetchone()

@@ -214,6 +214,93 @@ def test_verify_code_cannot_connect_to_host_unix_socket(tmp_path):
         os.rmdir(sock_dir)
 
 
+@pytest.mark.skipif(not git_artifact.sandbox_available(), reason="OS sandbox unavailable")
+def test_verify_code_cannot_connect_to_unix_socket_in_mounted_readonly_dir(tmp_path, monkeypatch):
+    """Issue #7: Even when a pathname Unix socket sits inside a read-only system/interpreter
+    directory mounted into the sandbox, `verify` blocks connecting to it (on macOS via
+    `sandbox-exec`, and on Linux via `bwrap --seccomp` + socket masking) while keeping
+    anonymous `SOCK_STREAM` `socketpair()` (e.g. `asyncio`) functional.
+    """
+    import os
+    import tempfile
+
+    e = _env(tmp_path)
+    # Create a short directory outside /tmp (or exposed explicitly in _LINUX_SYSTEM_DIRS) so Linux
+    # mounts it read-only into the sandbox rather than hiding it under the tmpfs on /tmp.
+    sock_dir = tempfile.mkdtemp(dir=os.getcwd(), prefix=".ro-s-")
+    sock_path = os.path.join(sock_dir, "s")
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(sock_path)
+        srv.listen(1)
+        srv.settimeout(0.1)
+        # Expose sock_dir as if it were one of the default read-only system directories (bypassing
+        # custom-mount scan if treated as a default system dir, so Linux seccomp is directly exercised!).
+        real_sock_dir = os.path.realpath(sock_dir)
+        monkeypatch.setattr(
+            git_artifact,
+            "_DEFAULT_LINUX_SYSTEM_DIRS",
+            (*git_artifact._DEFAULT_LINUX_SYSTEM_DIRS, real_sock_dir),
+        )
+        monkeypatch.setattr(
+            git_artifact,
+            "_LINUX_SYSTEM_DIRS",
+            (*git_artifact._LINUX_SYSTEM_DIRS, real_sock_dir),
+        )
+        _commit(
+            e["work"],
+            {
+                "app.py": textwrap.dedent(
+                    f"""
+                    import asyncio
+                    import socket
+
+                    # Anonymous SOCK_STREAM socketpair (used by asyncio) must still work:
+                    a, b = socket.socketpair()
+                    a.send(b"ok")
+                    assert b.recv(2) == b"ok"
+                    a.close()
+                    b.close()
+                    asyncio.run(asyncio.sleep(0))
+
+                    # Pathname AF_UNIX socket inside mounted read-only dir must fail:
+                    try:
+                        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        try:
+                            s.connect({os.path.join(real_sock_dir, 's')!r})
+                            raise SystemExit(88)
+                        finally:
+                            s.close()
+                    except OSError:
+                        pass
+
+                    def add(x, y):
+                        return x + y
+                    """
+                )
+            },
+        )
+        dec, rec = e["ext"].handle_proposal(_prop("verify", "alice"))
+        assert dec.reason_code == "VERIFICATION_PASSED", (dec.message, rec and rec.exit_code)
+        try:
+            conn, _ = srv.accept()
+            conn.close()
+            connected = True
+        except (socket.timeout, OSError):
+            connected = False
+        assert connected is False
+    finally:
+        srv.close()
+        try:
+            os.unlink(sock_path)
+        except OSError:
+            pass
+        try:
+            os.rmdir(sock_dir)
+        except OSError:
+            pass
+
+
 def test_protected_paths_stay_hidden_inside_an_exposed_prefix(host_dir):
     """A ledger or repository inside an interpreter prefix (e.g. a virtualenv at a repo root)
     must stay unreadable even though the rest of the prefix is exposed."""
